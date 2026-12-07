@@ -668,10 +668,9 @@ Limitations
   value column as an array type; a scalar `bytea` value column is rejected.
 
 ### Other
-- Redis has acquired cursors in 2.8+. This is used in all the
-  mainline branches from REL9_2_STABLE on, for operations which would otherwise
-  either scan the entire Redis database in a single sweep, or scan a single,
-  possible large, keyset in a single sweep.
+- `redis_fdw` uses Redis cursors (`SCAN`, and `SSCAN` over a keyset) for
+  operations which would otherwise either scan the entire Redis database in a
+  single sweep, or scan a single, possibly large, keyset in a single sweep.
 
 - There is no [MVCC](https://en.wikipedia.org/wiki/Multiversion_concurrency_control),
   which leaves us with no way to atomically query the database for the available

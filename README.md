@@ -2,7 +2,7 @@ Redis Foreign Data Wrapper for PostgreSQL
 ==========================================
 
 This is a foreign data wrapper (FDW) to connect [PostgreSQL](https://www.postgresql.org/)
-to [Redis](http://redis.io/) key/value databases. This FDW works with PostgreSQL 10+
+to [Redis](http://redis.io/) key/value databases. This FDW works with PostgreSQL 14+
 and requires Redis 6.0 or later; any Valkey release qualifies too, since the
 Valkey version series begins at 7.2.0, above that floor. Note that CI tests
 against Valkey only, currently 9.0.4, so other servers and older versions are
@@ -94,7 +94,8 @@ Installation
 
 ### Package installation
 
-No deb or rpm packages are available.
+No deb or rpm packages are available. Releases are published as source on
+the [GitHub releases page](https://github.com/pg-redis-fdw/redis_fdw/releases).
 
 ### Source installation
 
@@ -107,21 +108,23 @@ on your system. You can checkout the `hiredis` from github or it might be availa
 
 #### Build and install on OS
 
-Ensure `pg_config` is callable without full path, build and install `regis_fdw`
-with commands below. Use release you need instead of `{REL}`, for ex.
-`REL_15_STABLE`, `REL_16_STABLE`.
+Ensure `pg_config` is callable without full path, then build and install
+`redis_fdw` from a release, for example `v3.0.0`:
 
 ```sh
-git clone https://github.com/pg-redis-fdw/redis_fdw.git -b {REL}
+git clone https://github.com/pg-redis-fdw/redis_fdw.git -b v3.0.0
+cd redis_fdw
 
 make USE_PGXS=1
 sudo make install USE_PGXS=1
 ```
 
-Make necessary changes for your PostgreSQL version if needed.
-You will need to have the right branch checked out to match the PostgreSQL
-release you are building against, as the FDW API has changed from release
-to release.
+A source archive downloaded from the releases page builds the same way. To
+build the latest development code instead, use the `master` branch.
+
+One codebase supports every PostgreSQL release from 14 on, so there is no
+need to match a branch to your PostgreSQL version. The `REL_*_STABLE`
+branches are historical and no longer maintained.
 
 Usage
 -----
@@ -427,7 +430,25 @@ Functions
 ---------
 
 As well as the standard `redis_fdw_handler()` and `redis_fdw_validator()`
-functions, `redis_fdw` provides no user-callable utility functions.
+functions, `redis_fdw` provides two functions that report versions:
+
+- `redis_fdw_version()` returns the `redis_fdw` release as an integer,
+  major * 100 + minor: `300` for any 3.0.x release.
+- `redis_fdw_hiredis_version()` returns the version of the hiredis library
+  `redis_fdw` was built against, as major * 10000 + minor * 100 + patch:
+  `10203` for hiredis 1.2.3.
+
+```sql
+select redis_fdw_version();
+ redis_fdw_version
+-------------------
+               300
+```
+
+The version shown by `\dx`, or in `pg_extension.extversion`, is something
+else: the version of the extension's SQL objects, currently `2.0`. It
+changes only when those objects change, so it is not the release, and
+`ALTER EXTENSION redis_fdw UPDATE` is needed only when it does.
 
 Identifier case handling
 ------------------------
@@ -678,8 +699,9 @@ Limitations
   The FDW makes no attempt to detect this situation. Users should be aware of
   the possibility.
 
-- There was no such thing as a cursor in Redis 2.8- in the SQL sense. Redis
-  releases prior to 2.8 are maintained on the REL9_x_STABLE_pre2.8 branches.
+- There was no such thing as a cursor in Redis 2.8- in the SQL sense. The
+  REL9_x_STABLE_pre2.8 branches are historical code for Redis releases prior
+  to 2.8; they are not maintained or supported.
 
 Tests
 -----

@@ -53,6 +53,8 @@ run_case define_stale    1 "sed -E -i '${define_sed}#define REDIS_FDW_CODE_VERSI
 run_case define_tabs     0 "sed -E -i '${define_sed}#define REDIS_FDW_CODE_VERSION\t\t300/' redis_fdw.c"
 run_case minor_ten       0 "set_meta '.version = \"3.10.0\"'; sed -E -i '${define_sed}#define REDIS_FDW_CODE_VERSION 310/' redis_fdw.c"
 run_case minor_ten_wrong 1 "set_meta '.version = \"3.10.0\"'; sed -E -i '${define_sed}#define REDIS_FDW_CODE_VERSION 301/' redis_fdw.c"
+run_case define_twice    1 "printf '#define REDIS_FDW_CODE_VERSION 300\\n' >> redis_fdw.c"
+run_case release_two_part 1 "set_meta '.version = \"3.0\"'" --tag v3.0
 run_case ext_mismatch    1 "sed -i \"s/^default_version = .*/default_version = '2.1'/\" redis_fdw.control"
 run_case sql_missing     1 'rm redis_fdw--2.0.sql'
 run_case provides_file   1 "set_meta '.provides.redis_fdw.file = \"redis_fdw--1.0.sql\"'"

@@ -40,10 +40,13 @@ fail()
 }
 
 # major.minor of a version string such as 3.10.0 or 2.0, as "major minor",
-# with leading zeros dropped so they compare as numbers; empty if malformed
+# with leading zeros dropped so they compare as numbers; empty if malformed.
+# With "full", require major.minor.patch, as PGXN does for a release.
 major_minor()
 {
-	if [[ $1 =~ ^([0-9]+)\.([0-9]+)($|[.-]) ]]; then
+	local re='^([0-9]+)\.([0-9]+)($|[.-])'
+	[ "${2-}" = full ] && re='^([0-9]+)\.([0-9]+)\.[0-9]+($|[-+])'
+	if [[ $1 =~ $re ]]; then
 		echo "$((10#${BASH_REMATCH[1]})) $((10#${BASH_REMATCH[2]}))"
 	fi
 }
@@ -60,11 +63,11 @@ data=$(awk '/^DATA[[:space:]]*[:+]?=/ { on = 1 }
             END { gsub(/\\/, " ", line); sub(/^[^=]*=/, "", line); print line }' "$root/Makefile")
 
 # 1. the release: META.json version against the C constant
-read -r maj min <<<"$(major_minor "$release")"
+read -r maj min <<<"$(major_minor "$release" full)"
 if [ -z "${maj-}" ]; then
 	fail "META.json version is not major.minor.patch: '$release'"
-elif [ -z "$code" ]; then
-	fail "no REDIS_FDW_CODE_VERSION #define found in redis_fdw.c"
+elif ! [[ $code =~ ^[0-9]+$ ]]; then
+	fail "expected one REDIS_FDW_CODE_VERSION #define in redis_fdw.c, found: '${code//$'\n'/, }'"
 elif [ "$((maj * 100 + min))" -ne "$((10#$code))" ]; then
 	fail "release mismatch: META.json version $release vs REDIS_FDW_CODE_VERSION $code (expected $((maj * 100 + min)))"
 fi

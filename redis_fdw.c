@@ -82,11 +82,13 @@
 PG_MODULE_MAGIC;
 
 /*
- * Code version is updated at new release.
- * The last two digits are the minor version, whilst the leading digits should
- * match the SQL API major version, e.g. 2 for 2.x.
+ * The release version, as major * 100 + minor (3.0.x is 300), returned by
+ * redis_fdw_version().  It must match the "version" in META.json, which CI
+ * checks; patch releases leave it unchanged.  It is not the SQL extension
+ * version in redis_fdw.control, which is separate and changes only when the
+ * extension's SQL objects change.
  */
-#define REDIS_FDW_CODE_VERSION  201
+#define REDIS_FDW_CODE_VERSION 300
 
 #define PROCID_TEXTEQ 67
 

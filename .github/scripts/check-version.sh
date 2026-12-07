@@ -1,0 +1,96 @@
+#!/bin/bash
+#
+# Check that redis_fdw's version numbers agree with each other.
+#
+# There are two numbers, kept separate on purpose:
+#
+#   the release   - META.json "version" (e.g. 3.0.0), and the C constant
+#                   REDIS_FDW_CODE_VERSION returned by redis_fdw_version(),
+#                   which is major * 100 + minor (300)
+#   the extension - default_version in redis_fdw.control (e.g. 2.0), and
+#                   META.json's provides.redis_fdw, which changes only when
+#                   the extension's SQL objects change
+#
+# Usage: check-version.sh [--tag TAG]
+#
+# With --tag, also require TAG to be "v" followed by META.json's version,
+# for a run triggered by pushing a release tag. Every mismatch is reported
+# on stderr; the exit status is 1 if there was any.
+#
+# Needs jq. CHECK_VERSION_ROOT overrides the repository root, which is
+# otherwise found from this script's own location.
+
+set -u
+
+root=${CHECK_VERSION_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
+tag=
+failed=0
+
+while [ $# -gt 0 ]; do
+	case $1 in
+		--tag) tag=${2-}; shift 2 || shift ;;
+		*) echo "usage: $0 [--tag TAG]" >&2; exit 2 ;;
+	esac
+done
+
+fail()
+{
+	echo "version check: $*" >&2
+	failed=1
+}
+
+# major.minor of a version string such as 3.10.0 or 2.0, as "major minor",
+# with leading zeros dropped so they compare as numbers; empty if malformed
+major_minor()
+{
+	if [[ $1 =~ ^([0-9]+)\.([0-9]+)($|[.-]) ]]; then
+		echo "$((10#${BASH_REMATCH[1]})) $((10#${BASH_REMATCH[2]}))"
+	fi
+}
+
+meta="$root/META.json"
+release=$(jq -r '.version // empty' "$meta")
+ext_meta=$(jq -r '.provides.redis_fdw.version // empty' "$meta")
+ext_file=$(jq -r '.provides.redis_fdw.file // empty' "$meta")
+code=$(sed -nE 's/^#define[[:space:]]+REDIS_FDW_CODE_VERSION[[:space:]]+([0-9]+).*/\1/p' "$root/redis_fdw.c")
+ext_control=$(sed -nE "s/^default_version[[:space:]]*=[[:space:]]*'([^']*)'.*/\1/p" "$root/redis_fdw.control")
+# the DATA assignment, with any backslash-continued lines joined on
+data=$(awk '/^DATA[[:space:]]*[:+]?=/ { on = 1 }
+            on { line = line " " $0; if ($0 !~ /\\$/) exit }
+            END { gsub(/\\/, " ", line); sub(/^[^=]*=/, "", line); print line }' "$root/Makefile")
+
+# 1. the release: META.json version against the C constant
+read -r maj min <<<"$(major_minor "$release")"
+if [ -z "${maj-}" ]; then
+	fail "META.json version is not major.minor.patch: '$release'"
+elif [ -z "$code" ]; then
+	fail "no REDIS_FDW_CODE_VERSION #define found in redis_fdw.c"
+elif [ "$((maj * 100 + min))" -ne "$((10#$code))" ]; then
+	fail "release mismatch: META.json version $release vs REDIS_FDW_CODE_VERSION $code (expected $((maj * 100 + min)))"
+fi
+
+# 2. the extension: META.json provides against the control file
+if [ -z "$ext_control" ]; then
+	fail "no default_version found in redis_fdw.control"
+elif [ "$(major_minor "$ext_meta")" != "$(major_minor "$ext_control")" ]; then
+	fail "extension mismatch: META.json provides.redis_fdw.version '$ext_meta' vs redis_fdw.control default_version '$ext_control'"
+fi
+
+# 3. the default version's install script exists and is installed
+script="redis_fdw--$ext_control.sql"
+if [ -n "$ext_control" ]; then
+	[ -f "$root/$script" ] || fail "install script mismatch: $script vs no such file"
+	[[ " $data " == *" $script "* ]] || fail "install script mismatch: $script vs Makefile DATA:$data"
+fi
+
+# 4. META.json names that same script
+if [ -n "$ext_control" ] && [ "$ext_file" != "$script" ]; then
+	fail "provides file mismatch: META.json provides.redis_fdw.file '$ext_file' vs $script"
+fi
+
+# 5. a release tag names the release
+if [ -n "$tag" ] && [ "$tag" != "v$release" ]; then
+	fail "tag mismatch: $tag vs v$release (from META.json)"
+fi
+
+exit $failed

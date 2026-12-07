@@ -3,6 +3,9 @@ name: CI
 on:
   push:
     branches: [master]
+    # A release tag gets the full run too, and the version job then also
+    # checks that the tag names the version META.json declares.
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -17,6 +20,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The release version (META.json "version", REDIS_FDW_CODE_VERSION) and the
+  # SQL extension version (redis_fdw.control, META.json provides) are kept by
+  # hand, and once drifted unnoticed for over a year. This checks each pair
+  # agrees. It is independent of the test matrix, so a version mismatch does
+  # not hide test results.
+  version:
+    name: Version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Test the version check itself
+        run: bash .github/scripts/test-check-version.sh
+
+      - name: Check the version numbers agree
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then
+            .github/scripts/check-version.sh --tag "$GITHUB_REF_NAME"
+          else
+            .github/scripts/check-version.sh
+          fi
+
   test:
     name: PostgreSQL ${{ matrix.pg }}
     runs-on: ubuntu-latest

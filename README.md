@@ -761,6 +761,10 @@ Contributing
 
 Opening issues and pull requests on GitHub are welcome.
 
+Before changing the code, read [AGENTS.md](AGENTS.md): how to build and test,
+the conventions the code follows, and what a pull request needs. It is written
+for human contributors and coding agents alike.
+
 Useful links
 ------------
 

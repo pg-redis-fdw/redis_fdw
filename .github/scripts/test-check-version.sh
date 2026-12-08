@@ -59,6 +59,7 @@ run_case sql_missing     1 'rm redis_fdw--2.1.sql'
 run_case provides_file   1 "set_meta '.provides.redis_fdw.file = \"redis_fdw--2.0.sql\"'"
 run_case upgrade_missing 1 'rm redis_fdw--2.0--2.1.sql'
 run_case upgrade_not_in_data 1 "sed -i 's/ redis_fdw--2.0--2.1.sql//' Makefile"
+run_case upgrade_wrong_source 1 "mv redis_fdw--2.0--2.1.sql redis_fdw--1.0--2.1.sql; sed -i 's/redis_fdw--2.0--2.1.sql/redis_fdw--1.0--2.1.sql/' Makefile"
 run_case provides_version 1 "set_meta '.provides.redis_fdw.version = \"2.0.0\"'"
 
 # Not a scratch copy: the real tree, checked from an unrelated directory

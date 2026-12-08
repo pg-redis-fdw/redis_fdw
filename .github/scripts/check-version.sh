@@ -100,6 +100,35 @@ if [ -n "$ext_control" ]; then
 		[[ " $data " == *" $f "* ]] && found=$f && break
 	done
 	[ -n "$found" ] || fail "upgrade script mismatch: no redis_fdw--*--$ext_control.sql both present and in Makefile DATA:$data"
+
+	# every other version with an installed install script must reach the
+	# default version through installed upgrade scripts, or installs at that
+	# version are stranded
+	upgrades=()
+	for f in $data; do
+		[[ $f =~ ^redis_fdw--([^-]+)--([^-]+)\.sql$ ]] && [ -f "$root/$f" ] &&
+			upgrades+=("${BASH_REMATCH[1]} ${BASH_REMATCH[2]}")
+	done
+	for f in $data; do
+		[[ $f =~ ^redis_fdw--([^-]+)\.sql$ ]] || continue
+		start=${BASH_REMATCH[1]}
+		[ "$start" = "$ext_control" ] && continue
+		reached=" $start "
+		frontier=$start
+		while [ -n "$frontier" ] && [[ $reached != *" $ext_control "* ]]; do
+			next=
+			for u in "${upgrades[@]}"; do
+				read -r from to <<<"$u"
+				if [[ " $frontier " == *" $from "* ]] && [[ $reached != *" $to "* ]]; then
+					reached+="$to "
+					next+=" $to"
+				fi
+			done
+			frontier=${next# }
+		done
+		[[ $reached == *" $ext_control "* ]] ||
+			fail "upgrade path mismatch: $start vs $ext_control (no chain of installed upgrade scripts)"
+	done
 fi
 
 # 5. META.json names that same script

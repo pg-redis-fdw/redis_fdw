@@ -430,25 +430,38 @@ Functions
 ---------
 
 As well as the standard `redis_fdw_handler()` and `redis_fdw_validator()`
-functions, `redis_fdw` provides two functions that report versions:
+functions, `redis_fdw` provides four functions that report versions. Two
+numbers are involved, and they are deliberately separate:
 
-- `redis_fdw_version()` returns the `redis_fdw` release as an integer,
-  major * 100 + minor: `300` for any 3.0.x release.
-- `redis_fdw_hiredis_version()` returns the version of the hiredis library
-  `redis_fdw` was built against, as major * 10000 + minor * 100 + patch:
-  `10203` for hiredis 1.2.3.
+- the **SQL extension version** (currently `2.1`), the version of the
+  extension's SQL objects, shown by `\dx` and in `pg_extension.extversion`.
+  It changes only when those objects change.
+- the **release** (currently `3.0.0`), the version of the `redis_fdw`
+  distribution, as in the release tag and `META.json`.
+
+| function | returns | example |
+|---|---|---|
+| `redis_fdw_sql_version()` | the installed SQL extension version, as text | `2.1` |
+| `redis_fdw_version()` | the installed SQL extension version, as major * 100 + minor | `201` |
+| `redis_fdw_release()` | the release of the loaded library, as text | `3.0.0` |
+| `redis_fdw_hiredis_version()` | the hiredis version `redis_fdw` was built against, as major * 10000 + minor * 100 + patch | `10203` for hiredis 1.2.3 |
+
+`redis_fdw_sql_version()` and `redis_fdw_version()` read the installed
+version from the catalog, so they always agree with `\dx`.
 
 ```sql
-select redis_fdw_version();
- redis_fdw_version
--------------------
-               300
+select redis_fdw_release(), redis_fdw_sql_version(), redis_fdw_version();
+ redis_fdw_release | redis_fdw_sql_version | redis_fdw_version
+-------------------+-----------------------+-------------------
+ 3.0.0             | 2.1                   |               201
 ```
 
-The version shown by `\dx`, or in `pg_extension.extversion`, is something
-else: the version of the extension's SQL objects, currently `2.0`. It
-changes only when those objects change, so it is not the release, and
-`ALTER EXTENSION redis_fdw UPDATE` is needed only when it does.
+After installing a new release, run `ALTER EXTENSION redis_fdw UPDATE` in
+each database that uses it, to bring the SQL objects up to date. Until
+then the release is the new one but the SQL extension version is the old
+one, and functions added since (such as `redis_fdw_sql_version()` and
+`redis_fdw_release()` in 2.1) are missing. On a 2.0 install
+`redis_fdw_version()` reports `200`.
 
 Identifier case handling
 ------------------------

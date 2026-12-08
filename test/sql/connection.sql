@@ -139,6 +139,73 @@ rollback to s;
 select value from db15_conntest;
 commit;
 
+-- A close the connection check cannot see. The check makes no round trip, so
+-- a server close whose FIN has not reached this host yet - delayed, or lost
+-- by a NAT or firewall that dropped the connection silently - passes it, and
+-- the first command on the connection then meets the dead socket. That
+-- command is resent once on a new connection, as a PING used to make
+-- invisible (issue #96). skip_connection_check makes every close look like
+-- that, so the test does not depend on winning a race.
+--
+-- One case per kind of first command: a scan, whose first command is sent
+-- while planning; a pushed-down single-key lookup; and a write, which must
+-- happen exactly once.
+set redis_fdw.skip_connection_check = on;
+
+select value from db15_conntest;
+\! redis-cli CLIENT KILL TYPE normal > /dev/null
+select value from db15_conntest;
+
+-- The query first caches a live connection for the kill to close, which the
+-- statement above leaves only if its retry worked.
+select count(*) from db15_conntest;
+\! redis-cli CLIENT KILL TYPE normal > /dev/null
+select value from db15_conntest where key = 'conntest_a';
+
+\! redis-cli CLIENT KILL TYPE normal > /dev/null
+insert into db15_conntest values ('conntest_b', 'written once');
+select key, value from db15_conntest order by key;
+
+-- Two first commands that are pipelines, so the whole pipeline must be resent
+-- and every reply read in order: a batched insert, a SET NX per row; and a
+-- single-key lookup on a keyset table, SISMEMBER then the value. The ALTER
+-- invalidates the cached connection, so a query first caches a live one for
+-- the kill to close.
+alter foreign table db15_conntest options (add batch_size '10');
+select count(*) from db15_conntest;
+\! redis-cli CLIENT KILL TYPE normal > /dev/null
+insert into db15_conntest values ('conntest_c', 'batch 1'),
+  ('conntest_d', 'batch 2'), ('conntest_e', 'batch 3');
+alter foreign table db15_conntest options (drop batch_size);
+select key, value from db15_conntest order by key;
+
+create foreign table db15_conntest_ks(key text, value text)
+       server localredis
+       options (database '15', tablekeyset 'ksconn');
+insert into db15_conntest_ks values ('ksconn_a', 'in the keyset');
+\! redis-cli CLIENT KILL TYPE normal > /dev/null
+select key, value from db15_conntest_ks where key = 'ksconn_a';
+delete from db15_conntest_ks;
+drop foreign table db15_conntest_ks;
+
+-- Only the first command after checkout is resent. Once a command on the
+-- connection has succeeded, a later failure is reported as before: the
+-- transaction above relies on that, and this one must too.
+begin;
+select value from db15_conntest where key = 'conntest_b';
+\! redis-cli CLIENT KILL TYPE normal > /dev/null
+do $$
+begin
+  perform value from db15_conntest;
+  raise notice 'unexpectedly succeeded on a dead socket';
+exception when others then
+  raise notice 'connection loss detected';
+end
+$$;
+commit;
+
+reset redis_fdw.skip_connection_check;
+
 delete from db15_conntest;
 
 drop foreign table db15_conntest;
@@ -185,6 +252,15 @@ create foreign table db15_acl(key text, value text)
        options (database '15', tablekeyprefix 'acltest_');
 
 select * from db15_acl order by key;
+
+-- The connection the first command is resent on authenticates and selects
+-- the database again: a missing SELECT would read database 0 and find no
+-- rows, and a missing AUTH would leave the connection as the default user.
+set redis_fdw.skip_connection_check = on;
+\! redis-cli CLIENT KILL TYPE normal > /dev/null
+select * from db15_acl order by key;
+\! redis-cli CLIENT LIST | grep -c ' user=fdwtest '
+reset redis_fdw.skip_connection_check;
 
 -- A wrong password must be refused. This is the case that carries the weight:
 -- were AUTH skipped altogether, the connection would fall back to the

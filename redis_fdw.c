@@ -76,6 +76,7 @@
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
@@ -410,6 +411,19 @@ typedef struct RedisConnCacheEntry
 	redisContext *context;
 	bool		used_in_xact;	/* checked out in the current transaction */
 	bool		invalidated;	/* discard at end of transaction */
+	bool		unproven;		/* checked out with no round trip, and no
+								 * reply read since: see redis_get_reply */
+	StringInfo	replay;			/* while unproven, every command appended
+								 * since checkout, formatted; in
+								 * TopTransactionContext */
+
+	/*
+	 * What the connection was opened with, for redis_get_reply to open it
+	 * again: the key holds the same, but truncated to fit. In
+	 * CacheMemoryContext; NULL when not given.
+	 */
+	char	   *username;
+	char	   *password;
 } RedisConnCacheEntry;
 
 /* Connection cache - shared within backend */
@@ -423,6 +437,17 @@ static bool RedisConnCacheInitialized = false;
  * to end of transaction, by which time no executor state holds a reference.
  */
 static List *RedisDeadContexts = NIL;
+
+/* How many entries are unproven, so redis_get_reply can skip the lookup */
+static int	RedisUnprovenCount = 0;
+
+/*
+ * redis_fdw.skip_connection_check, for the regression tests only: accept a
+ * cached connection on checkout without polling it. A close the check would
+ * have seen then looks exactly like one that had not yet arrived - the case
+ * the check cannot see, which otherwise only a race can reproduce.
+ */
+static bool redis_skip_connection_check = false;
 
 /*
  * SQL functions
@@ -589,6 +614,19 @@ static redisReply *redis_authenticate(redisContext *context,
 						const char *username, const char *password);
 static redisContext *redis_get_connection(redisTableOptions *options);
 static RedisConnCacheEntry *redis_find_cache_entry(redisContext *context);
+static void redis_forget_entry(RedisConnCacheEntry *entry);
+static bool redis_start_session(redisContext *context, const char *username,
+								const char *password, int database,
+								char **session_err);
+static void redis_set_unproven(RedisConnCacheEntry *entry, bool unproven);
+static RedisConnCacheEntry *redis_unproven_entry(redisContext *context);
+static int	redis_append(redisContext *context, const char *format,...);
+static int	redis_append_argv(redisContext *context, int argc,
+							  const char **argv, const size_t *argvlen);
+static int	redis_get_reply(redisContext *context, void **reply);
+static void *redis_exec(redisContext *context, const char *format,...);
+static void *redis_exec_argv(redisContext *context, int argc,
+							 const char **argv, const size_t *argvlen);
 static void redis_discard_connection(redisContext *context);
 static void redis_conn_cache_end_xact(void);
 static void redis_xact_callback(XactEvent event, void *arg);
@@ -757,6 +795,8 @@ redis_conn_cache_end_xact(void)
 		while ((entry = hash_seq_search(&scan)) != NULL)
 		{
 			entry->used_in_xact = false;
+			entry->unproven = false;
+			entry->replay = NULL;	/* TopTransactionContext is going */
 
 			if (entry->invalidated && entry->context)
 			{
@@ -766,6 +806,8 @@ redis_conn_cache_end_xact(void)
 			}
 		}
 	}
+
+	RedisUnprovenCount = 0;
 
 	foreach(lc, RedisDeadContexts)
 		redisFree((redisContext *) lfirst(lc));
@@ -818,6 +860,19 @@ _PG_init(void)
 								   (Datum) 0);
 
 	RegisterXactCallback(redis_xact_callback, NULL);
+
+	DefineCustomBoolVariable("redis_fdw.skip_connection_check",
+							 "Accept cached connections without checking them. For testing only.",
+							 NULL,
+							 &redis_skip_connection_check,
+							 false,
+							 PGC_SUSET,
+							 GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
+							 NULL, NULL, NULL);
+
+#if PG_VERSION_NUM >= 150000
+	MarkGUCPrefixReserved("redis_fdw");
+#endif
 }
 
 /*
@@ -858,10 +913,13 @@ redis_build_cache_key(RedisConnCacheKey *key, redisTableOptions *options)
  *		the caller reconnects.
  *
  *		This replaces a PING that cost one network round trip on the first
- *		checkout in every transaction - every statement, in autocommit. Like
- *		the PING, it cannot see a peer that vanished without closing the
- *		connection; the next command then fails and the connection is
- *		discarded, as it was before.
+ *		checkout in every transaction - every statement, in autocommit. It
+ *		cannot see a close that has not reached this host yet, which the PING
+ *		would have failed on in place of the first real command; so the
+ *		connection is marked unproven, and redis_get_reply resends that first
+ *		command on the connection reopened. Like the PING, nothing can see a
+ *		peer that vanished without closing the connection; the command then
+ *		fails, or times out, on the reopened connection too.
  */
 static bool
 redis_validate_connection(redisContext *context)
@@ -894,23 +952,75 @@ redis_validate_connection(redisContext *context)
  *		Send the Redis AUTH command, binary-safely. Uses the ACL
  *		"AUTH username password" form when a username is supplied,
  *		otherwise falls back to the legacy "AUTH password" form.
+ *
+ *		This calls hiredis directly, not redis_exec_argv: it runs on a
+ *		connection being opened, which is never unproven, and on the one
+ *		redis_get_reply is reopening, which must not retry in turn.
  */
 static redisReply *
 redis_authenticate(redisContext *context, const char *username, const char *password)
 {
-	size_t		password_len = strlen(password);
+	const char *argv[3];
+	size_t		argvlen[3];
+	int			argc = 0;
 
+	argv[argc] = "AUTH";
+	argvlen[argc++] = sizeof("AUTH") - 1;
 	if (username)
-		return redis_command_impl(context, "AUTH", sizeof("AUTH") - 1,
-								  username, strlen(username),
-								  NULL, 0, password, password_len);
-	else
 	{
-		const char *argv[2] = {"AUTH", password};
-		size_t		argvlen[2] = {sizeof("AUTH") - 1, password_len};
-
-		return redisCommandArgv(context, 2, argv, argvlen);
+		argv[argc] = username;
+		argvlen[argc++] = strlen(username);
 	}
+	argv[argc] = password;
+	argvlen[argc++] = strlen(password);
+
+	return redisCommandArgv(context, argc, argv, argvlen);
+}
+
+/*
+ * redis_start_session
+ *		Authenticate, if a password is given, and select the database, on a
+ *		connection just opened or just reopened.
+ *
+ *		On failure, sets *session_err to the whole message and returns false; the
+ *		caller decides what to do with the connection. Like
+ *		redis_authenticate, this calls hiredis directly.
+ */
+static bool
+redis_start_session(redisContext *context, const char *username,
+					const char *password, int database, char **session_err)
+{
+	redisReply *reply;
+
+	if (password)
+	{
+		reply = redis_authenticate(context, username, password);
+
+		if (!reply || reply->type == REDIS_REPLY_ERROR)
+		{
+			*session_err = psprintf("failed to authenticate to Redis: %s",
+							   reply ? reply->str : context->errstr);
+			if (reply)
+				freeReplyObject(reply);
+			return false;
+		}
+
+		freeReplyObject(reply);
+	}
+
+	reply = redisCommand(context, "SELECT %d", database);
+
+	if (!reply || reply->type == REDIS_REPLY_ERROR)
+	{
+		*session_err = psprintf("failed to select database %d: %s", database,
+						   reply ? reply->str : context->errstr);
+		if (reply)
+			freeReplyObject(reply);
+		return false;
+	}
+
+	freeReplyObject(reply);
+	return true;
 }
 
 /*
@@ -926,7 +1036,7 @@ redis_get_connection(redisTableOptions *options)
 	RedisConnCacheEntry *entry;
 	bool		found;
 	redisContext *context;
-	redisReply *reply;
+	char	   *session_err;
 	struct timeval timeout = {1, 500000};
 
 	redis_conn_cache_init();
@@ -934,6 +1044,17 @@ redis_get_connection(redisTableOptions *options)
 	redis_build_cache_key(&key, options);
 
 	entry = hash_search(RedisConnCache, &key, HASH_ENTER, &found);
+
+	if (!found)
+	{
+		entry->context = NULL;
+		entry->used_in_xact = false;
+		entry->invalidated = false;
+		entry->unproven = false;
+		entry->replay = NULL;
+		entry->username = NULL;
+		entry->password = NULL;
+	}
 
 	if (found && entry->context)
 	{
@@ -950,9 +1071,12 @@ redis_get_connection(redisTableOptions *options)
 		if (entry->used_in_xact)
 			return entry->context;
 
-		if (!entry->invalidated && redis_validate_connection(entry->context))
+		if (!entry->invalidated &&
+			(redis_skip_connection_check ||
+			 redis_validate_connection(entry->context)))
 		{
 			entry->used_in_xact = true;
+			redis_set_unproven(entry, true);
 			return entry->context;
 		}
 
@@ -969,76 +1093,50 @@ redis_get_connection(redisTableOptions *options)
 		char	   *errstr = pstrdup(context->errstr);
 
 		redisFree(context);
-		hash_search(RedisConnCache, &key, HASH_REMOVE, NULL);
+		redis_forget_entry(entry);
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
 				 errmsg("failed to connect to Redis: %s", errstr)));
 	}
 
-	if (options->password)
+	if (!redis_start_session(context, options->username, options->password,
+							 options->database, &session_err))
 	{
-		reply = redis_authenticate(context, options->username, options->password);
-
-		if (!reply)
-		{
-			char	   *err = pstrdup(context->errstr);
-
-			redisFree(context);
-			hash_search(RedisConnCache, &key, HASH_REMOVE, NULL);
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("failed to authenticate to Redis: %s", err)));
-		}
-
-		if (reply->type == REDIS_REPLY_ERROR)
-		{
-			char	   *err = pstrdup(reply->str);
-
-			freeReplyObject(reply);
-			redisFree(context);
-			hash_search(RedisConnCache, &key, HASH_REMOVE, NULL);
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("failed to authenticate to Redis: %s", err)));
-		}
-
-		freeReplyObject(reply);
-	}
-
-	reply = redisCommand(context, "SELECT %d", options->database);
-
-	if (!reply)
-	{
-		char	   *err = pstrdup(context->errstr);
-
 		redisFree(context);
-		hash_search(RedisConnCache, &key, HASH_REMOVE, NULL);
+		redis_forget_entry(entry);
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("failed to select database %d: %s",
-						options->database, err)));
+				 errmsg("%s", session_err)));
 	}
 
-	if (reply->type == REDIS_REPLY_ERROR)
-	{
-		char	   *err = pstrdup(reply->str);
-
-		freeReplyObject(reply);
-		redisFree(context);
-		hash_search(RedisConnCache, &key, HASH_REMOVE, NULL);
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("failed to select database %d: %s",
-						options->database, err)));
-	}
-
-	freeReplyObject(reply);
+	if (entry->username)
+		pfree(entry->username);
+	if (entry->password)
+		pfree(entry->password);
+	entry->username = options->username ?
+		MemoryContextStrdup(CacheMemoryContext, options->username) : NULL;
+	entry->password = options->password ?
+		MemoryContextStrdup(CacheMemoryContext, options->password) : NULL;
 
 	entry->context = context;
 	entry->used_in_xact = true;
 	entry->invalidated = false;
 
 	return context;
+}
+
+/*
+ * redis_forget_entry
+ *		Remove a cache entry that holds no connection, after a failed connect.
+ */
+static void
+redis_forget_entry(RedisConnCacheEntry *entry)
+{
+	if (entry->username)
+		pfree(entry->username);
+	if (entry->password)
+		pfree(entry->password);
+	hash_search(RedisConnCache, &entry->key, HASH_REMOVE, NULL);
 }
 
 /*
@@ -1102,9 +1200,265 @@ redis_discard_connection(redisContext *context)
 	RedisDeadContexts = lappend(RedisDeadContexts, entry->context);
 	MemoryContextSwitchTo(oldcxt);
 
+	redis_set_unproven(entry, false);
 	entry->context = NULL;
 	entry->invalidated = false;
 	entry->used_in_xact = false;
+}
+
+/*
+ * redis_set_unproven
+ *		Mark a cache entry unproven, or proven again, keeping
+ *		RedisUnprovenCount in step.
+ *
+ *		A connection is unproven from a checkout that made no round trip until
+ *		the first reply is read from it. Going proven drops the commands kept
+ *		for replay.
+ */
+static void
+redis_set_unproven(RedisConnCacheEntry *entry, bool unproven)
+{
+	if (entry->unproven == unproven)
+		return;
+
+	entry->unproven = unproven;
+
+	if (unproven)
+	{
+		RedisUnprovenCount++;
+		entry->replay = NULL;
+	}
+	else
+	{
+		RedisUnprovenCount--;
+		if (entry->replay)
+		{
+			pfree(entry->replay->data);
+			pfree(entry->replay);
+			entry->replay = NULL;
+		}
+	}
+}
+
+/*
+ * redis_unproven_entry
+ *		The cache entry holding this connection, if it is unproven; else NULL.
+ *
+ *		Nearly always nothing is unproven, and then this costs nothing.
+ */
+static RedisConnCacheEntry *
+redis_unproven_entry(redisContext *context)
+{
+	RedisConnCacheEntry *entry;
+
+	if (RedisUnprovenCount == 0)
+		return NULL;
+
+	entry = redis_find_cache_entry(context);
+
+	return (entry && entry->unproven) ? entry : NULL;
+}
+
+/*
+ * redis_keep_for_replay
+ *		Append a formatted command to the connection's output buffer and, the
+ *		connection being unproven, to its replay buffer too. Frees cmd.
+ */
+static int
+redis_keep_for_replay(RedisConnCacheEntry *entry, redisContext *context,
+					  char *cmd, long long len)
+{
+	int			rc;
+
+	if (!entry->replay)
+	{
+		MemoryContext oldcxt = MemoryContextSwitchTo(TopTransactionContext);
+
+		entry->replay = makeStringInfo();
+		MemoryContextSwitchTo(oldcxt);
+	}
+
+	appendBinaryStringInfo(entry->replay, cmd, (int) len);
+
+	rc = redisAppendFormattedCommand(context, cmd, (size_t) len);
+	redisFreeCommand(cmd);
+
+	return rc;
+}
+
+/*
+ * redis_append, redis_append_argv
+ *		redisAppendCommand and redisAppendCommandArgv, keeping a copy of the
+ *		command for redis_get_reply to resend while the connection is
+ *		unproven. Use these, never hiredis directly, for any command sent on
+ *		a cached connection.
+ *
+ *		When the command cannot be formatted, hiredis is left to fail it, so
+ *		that it sets the context's error as it would have.
+ */
+static int
+redis_vappend(redisContext *context, const char *format, va_list ap)
+{
+	RedisConnCacheEntry *entry = redis_unproven_entry(context);
+
+	if (entry)
+	{
+		va_list		ap2;
+		char	   *cmd;
+		int			len;
+
+		va_copy(ap2, ap);
+		len = redisvFormatCommand(&cmd, format, ap2);
+		va_end(ap2);
+
+		if (len >= 0)
+			return redis_keep_for_replay(entry, context, cmd, len);
+	}
+
+	return redisvAppendCommand(context, format, ap);
+}
+
+static int
+redis_append(redisContext *context, const char *format,...)
+{
+	va_list		ap;
+	int			rc;
+
+	va_start(ap, format);
+	rc = redis_vappend(context, format, ap);
+	va_end(ap);
+
+	return rc;
+}
+
+static int
+redis_append_argv(redisContext *context, int argc, const char **argv,
+				  const size_t *argvlen)
+{
+	RedisConnCacheEntry *entry = redis_unproven_entry(context);
+
+	if (entry)
+	{
+		char	   *cmd;
+		long long	len = redisFormatCommandArgv(&cmd, argc, argv, argvlen);
+
+		if (len >= 0)
+			return redis_keep_for_replay(entry, context, cmd, len);
+	}
+
+	return redisAppendCommandArgv(context, argc, argv, argvlen);
+}
+
+/*
+ * redis_get_reply
+ *		redisGetReply, except that the first reply on a connection checked out
+ *		with no round trip is retried once, on the same context reopened.
+ *
+ *		redis_validate_connection checks a cached connection without a round
+ *		trip, so it passes one the server has closed when the close has not
+ *		reached this host yet - delayed, or never sent, as when a NAT or
+ *		firewall drops an idle connection silently. The first command then
+ *		meets a dead socket. The PING this replaced made that invisible, by
+ *		failing in its place and reconnecting (issue #96). So, until a reply
+ *		has been read from it, the connection keeps every command appended to
+ *		it, and if that first read fails, it is reopened in place, by
+ *		redisReconnect, and the commands are sent again.
+ *
+ *		Reopening in place matters: every holder of the context - two scans
+ *		can share one - keeps a valid pointer, to a working connection. The
+ *		session is set up again from what the entry was opened with, and
+ *		failing that is an error here, the connection being of no use.
+ *
+ *		A command is sent at most twice. It can only run twice if the server
+ *		ran it and the connection was lost before the reply was read, in the
+ *		moment before a first reply: the same window in which, without the
+ *		retry, an error would leave a write's effect unknown anyway. Running
+ *		twice is harmless for nearly every first command: a scan's first
+ *		command is a read, an UPDATE or DELETE always follows a scan, an
+ *		INSERT into a singleton-key table checks for the member first, and an
+ *		INSERT into a scalar table is SET NX, whose second run reports a
+ *		duplicate key rather than repeating the write. The exception is an
+ *		INSERT into a list table, which sends RPUSH first and could, in that
+ *		window, append its element twice.
+ */
+static int
+redis_get_reply(redisContext *context, void **reply)
+{
+	RedisConnCacheEntry *entry = redis_unproven_entry(context);
+	StringInfo	replay;
+	char	   *session_err;
+
+	if (!entry)
+		return redisGetReply(context, reply);
+
+	replay = entry->replay;
+	entry->replay = NULL;
+	redis_set_unproven(entry, false);
+
+	if (redisGetReply(context, reply) == REDIS_OK || !replay)
+		goto done;
+
+	if (redisReconnect(context) != REDIS_OK)
+		goto done;				/* the caller reports context->errstr */
+
+	if (!redis_start_session(context, entry->username, entry->password,
+							 entry->key.database, &session_err))
+	{
+		redis_discard_connection(context);
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+				 errmsg("%s", session_err)));
+	}
+
+	if (redisAppendFormattedCommand(context, replay->data, replay->len) == REDIS_OK)
+		(void) redisGetReply(context, reply);
+
+done:
+	if (replay)
+	{
+		pfree(replay->data);
+		pfree(replay);
+	}
+
+	return context->err ? REDIS_ERR : REDIS_OK;
+}
+
+/*
+ * redis_exec, redis_exec_argv
+ *		redisCommand and redisCommandArgv, by way of redis_append and
+ *		redis_get_reply. Use these, never hiredis directly, for any command
+ *		sent on a cached connection.
+ */
+static void *
+redis_finish_exec(redisContext *context, int rc)
+{
+	void	   *reply = NULL;
+
+	if (rc != REDIS_OK || redis_get_reply(context, &reply) != REDIS_OK)
+		return NULL;
+
+	return reply;
+}
+
+static void *
+redis_exec(redisContext *context, const char *format,...)
+{
+	va_list		ap;
+	int			rc;
+
+	va_start(ap, format);
+	rc = redis_vappend(context, format, ap);
+	va_end(ap);
+
+	return redis_finish_exec(context, rc);
+}
+
+static void *
+redis_exec_argv(redisContext *context, int argc, const char **argv,
+				const size_t *argvlen)
+{
+	return redis_finish_exec(context,
+							 redis_append_argv(context, argc, argv, argvlen));
 }
 
 /*
@@ -1697,7 +2051,7 @@ redisGetForeignRelSize(PlannerInfo *root,
 		char	   *buff = palloc(len * sizeof(char));
 
 		snprintf(buff, len, "%s*", escaped);
-		reply = redisCommand(context, "KEYS %s", buff);
+		reply = redis_exec(context, "KEYS %s", buff);
 	}
 	else
 #endif
@@ -1709,18 +2063,18 @@ redisGetForeignRelSize(PlannerInfo *root,
 				baserel->rows = 1;
 				return;
 			case PG_REDIS_HASH_TABLE:
-				reply = redisCommand(context, "HLEN %s", table_options.singleton_key);
+				reply = redis_exec(context, "HLEN %s", table_options.singleton_key);
 				break;
 			case PG_REDIS_LIST_TABLE:
-				reply = redisCommand(context, "LLEN %s", table_options.singleton_key);
+				reply = redis_exec(context, "LLEN %s", table_options.singleton_key);
 				break;
 			case PG_REDIS_SET_TABLE:
-				reply = redisCommand(context, "SCARD %s", table_options.singleton_key);
+				reply = redis_exec(context, "SCARD %s", table_options.singleton_key);
 				break;
 			case PG_REDIS_ZSET_TABLE:
 			case PG_REDIS_GEO_TABLE:
 				/* geo sets are zsets internally, so ZCARD works for them too */
-				reply = redisCommand(context, "ZCARD %s", table_options.singleton_key);
+				reply = redis_exec(context, "ZCARD %s", table_options.singleton_key);
 				break;
 			default:
 				;
@@ -1728,11 +2082,11 @@ redisGetForeignRelSize(PlannerInfo *root,
 	}
 	else if (table_options.keyset)
 	{
-		reply = redisCommand(context, "SCARD %s", table_options.keyset);
+		reply = redis_exec(context, "SCARD %s", table_options.keyset);
 	}
 	else
 	{
-		reply = redisCommand(context, "DBSIZE");
+		reply = redis_exec(context, "DBSIZE");
 	}
 
 	check_reply(reply, context, RTYPE(REDIS_REPLY_INTEGER),
@@ -1948,11 +2302,11 @@ redisExplainForeignScan(ForeignScanState *node, ExplainState *es)
 
 	if (festate->keyset)
 	{
-		reply = redisCommand(festate->context, "SCARD %s", festate->keyset);
+		reply = redis_exec(festate->context, "SCARD %s", festate->keyset);
 	}
 	else
 	{
-		reply = redisCommand(festate->context, "DBSIZE");
+		reply = redis_exec(festate->context, "DBSIZE");
 	}
 
 	check_reply(reply, festate->context, RTYPE(REDIS_REPLY_INTEGER),
@@ -2144,19 +2498,19 @@ redis_append_value_command(RedisFdwExecutionState *festate,
 	switch (festate->table_type)
 	{
 		case PG_REDIS_HASH_TABLE:
-			return redisAppendCommand(festate->context, "HGETALL %b", key, key_len);
+			return redis_append(festate->context, "HGETALL %b", key, key_len);
 		case PG_REDIS_LIST_TABLE:
-			return redisAppendCommand(festate->context, "LRANGE %b 0 -1", key, key_len);
+			return redis_append(festate->context, "LRANGE %b 0 -1", key, key_len);
 		case PG_REDIS_SET_TABLE:
-			return redisAppendCommand(festate->context, "SMEMBERS %b", key, key_len);
+			return redis_append(festate->context, "SMEMBERS %b", key, key_len);
 		case PG_REDIS_ZSET_TABLE:
 			if (festate->with_scores)
-				return redisAppendCommand(festate->context,
+				return redis_append(festate->context,
 										  "ZRANGE %b 0 -1 WITHSCORES", key, key_len);
-			return redisAppendCommand(festate->context, "ZRANGE %b 0 -1", key, key_len);
+			return redis_append(festate->context, "ZRANGE %b 0 -1", key, key_len);
 		case PG_REDIS_SCALAR_TABLE:
 		default:
-			return redisAppendCommand(festate->context, "GET %b", key, key_len);
+			return redis_append(festate->context, "GET %b", key, key_len);
 	}
 }
 
@@ -2455,7 +2809,7 @@ redis_prefetch_values(RedisFdwExecutionState *festate)
 	{
 		for (i = 0; i < n; i++)
 		{
-			if (redisGetReply(festate->context, (void **) &values[i]) != REDIS_OK)
+			if (redis_get_reply(festate->context, (void **) &values[i]) != REDIS_OK)
 				break;
 		}
 	}
@@ -2512,7 +2866,7 @@ redis_start_scan(RedisFdwExecutionState *festate)
 		switch (festate->table_type)
 		{
 			case PG_REDIS_SCALAR_TABLE:
-				reply = redisCommand(festate->context, "GET %s", festate->singleton_key);
+				reply = redis_exec(festate->context, "GET %s", festate->singleton_key);
 				break;
 			case PG_REDIS_HASH_TABLE:
 				/* the singleton case where a qual pushdown makes most sense */
@@ -2525,13 +2879,13 @@ redis_start_scan(RedisFdwExecutionState *festate)
 										   festate->singleton_key, strlen(festate->singleton_key));
 				break;
 			case PG_REDIS_LIST_TABLE:
-				reply = redisCommand(festate->context, "LRANGE %s 0 -1", festate->singleton_key);
+				reply = redis_exec(festate->context, "LRANGE %s 0 -1", festate->singleton_key);
 				break;
 			case PG_REDIS_SET_TABLE:
-				reply = redisCommand(festate->context, "SMEMBERS %s", festate->singleton_key);
+				reply = redis_exec(festate->context, "SMEMBERS %s", festate->singleton_key);
 				break;
 			case PG_REDIS_ZSET_TABLE:
-				reply = redisCommand(festate->context, "ZRANGEBYSCORE %s -inf inf WITHSCORES", festate->singleton_key);
+				reply = redis_exec(festate->context, "ZRANGEBYSCORE %s -inf inf WITHSCORES", festate->singleton_key);
 				break;
 			case PG_REDIS_GEO_TABLE:
 				/*
@@ -2539,7 +2893,7 @@ redis_start_scan(RedisFdwExecutionState *festate)
 				 * so search a box large enough to cover the whole Earth
 				 * from an arbitrary origin.
 				 */
-				reply = redisCommand(festate->context,
+				reply = redis_exec(festate->context,
 									 "GEOSEARCH %s FROMLONLAT 0 0 BYBOX 40075 40075 km ASC WITHCOORD",
 									 festate->singleton_key);
 				break;
@@ -2573,16 +2927,16 @@ redis_start_scan(RedisFdwExecutionState *festate)
 		else
 		{
 			if (festate->keyset)
-				ok = redisAppendCommand(festate->context, "SISMEMBER %b %b",
+				ok = redis_append(festate->context, "SISMEMBER %b %b",
 										festate->keyset, strlen(festate->keyset),
 										festate->qual_value, qual_len) == REDIS_OK;
 			if (ok)
 				ok = redis_append_value_command(festate, festate->qual_value,
 												qual_len) == REDIS_OK;
 			if (ok && festate->keyset)
-				ok = redisGetReply(festate->context, (void **) &sreply) == REDIS_OK;
+				ok = redis_get_reply(festate->context, (void **) &sreply) == REDIS_OK;
 			if (ok)
-				ok = redisGetReply(festate->context, (void **) &vreply) == REDIS_OK;
+				ok = redis_get_reply(festate->context, (void **) &vreply) == REDIS_OK;
 			if (!ok)
 			{
 				char	   *err = pstrdup(festate->context->errstr);
@@ -2639,19 +2993,19 @@ redis_start_scan(RedisFdwExecutionState *festate)
 		if (festate->keyset)
 		{
 			festate->cursor_search_string = "SSCAN %s %s" COUNT;
-			reply = redisCommand(festate->context, festate->cursor_search_string,
+			reply = redis_exec(festate->context, festate->cursor_search_string,
 								 festate->keyset, ZERO);
 		}
 		else if (festate->keyprefix)
 		{
 			festate->cursor_search_string = "SCAN %s MATCH %s*" COUNT;
-			reply = redisCommand(festate->context, festate->cursor_search_string,
+			reply = redis_exec(festate->context, festate->cursor_search_string,
 								 ZERO, redis_escape_glob(festate->keyprefix));
 		}
 		else
 		{
 			festate->cursor_search_string = "SCAN %s" COUNT;
-			reply = redisCommand(festate->context, festate->cursor_search_string, ZERO);
+			reply = redis_exec(festate->context, festate->cursor_search_string, ZERO);
 		}
 	}
 
@@ -2818,20 +3172,20 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 
 			if (festate->keyset)
 			{
-				creply = redisCommand(festate->context,
+				creply = redis_exec(festate->context,
 									  festate->cursor_search_string,
 									  festate->keyset, festate->cursor_id);
 			}
 			else if (festate->keyprefix)
 			{
-				creply = redisCommand(festate->context,
+				creply = redis_exec(festate->context,
 									  festate->cursor_search_string,
 									  festate->cursor_id,
 									  redis_escape_glob(festate->keyprefix));
 			}
 			else
 			{
-				creply = redisCommand(festate->context,
+				creply = redis_exec(festate->context,
 									  festate->cursor_search_string,
 									  festate->cursor_id);
 			}
@@ -4324,7 +4678,7 @@ check_reply(redisReply *reply, redisContext *context, int allowed,
 
 /*
  * redis_command_impl
- *		Execute a Redis command using redisCommandArgv for binary safety.
+ *		Execute a Redis command using redis_exec_argv for binary safety.
  *
  *		cmd/cmd_len: the Redis command and its length
  *		key/key_len: the Redis key and its length
@@ -4362,7 +4716,7 @@ redis_command_impl(redisContext *context,
 	argvlen[argc] = data_len;
 	argc++;
 
-	return redisCommandArgv(context, argc, argv, argvlen);
+	return redis_exec_argv(context, argc, argv, argvlen);
 }
 
 /*
@@ -4375,7 +4729,7 @@ redis_command_impl(redisContext *context,
 /*
  * redis_command1_impl / redis_command2_impl
  *		Execute a Redis command with 1 or 2 binary-safe arguments after the
- *		command name, via redisCommandArgv. Use these for commands like
+ *		command name, via redis_exec_argv. Use these for commands like
  *		"EXISTS key", "SISMEMBER key member", "RENAME key newkey" -
  *		redis_command_impl() above always appends a mandatory "data"
  *		argument, so it can't express these shapes.
@@ -4388,7 +4742,7 @@ redis_command1_impl(redisContext *context,
 	const char *argv[2] = {cmd, arg1};
 	size_t		argvlen[2] = {cmd_len, arg1_len};
 
-	return redisCommandArgv(context, 2, argv, argvlen);
+	return redis_exec_argv(context, 2, argv, argvlen);
 }
 
 static redisReply *
@@ -4400,7 +4754,7 @@ redis_command2_impl(redisContext *context,
 	const char *argv[3] = {cmd, arg1, arg2};
 	size_t		argvlen[3] = {cmd_len, arg1_len, arg2_len};
 
-	return redisCommandArgv(context, 3, argv, argvlen);
+	return redis_exec_argv(context, 3, argv, argvlen);
 }
 
 /*
@@ -4532,7 +4886,7 @@ redisExecForeignInsert(EState *estate,
 		switch (fmstate->table_type)
 		{
 			case PG_REDIS_SCALAR_TABLE:
-				sreply = redisCommand(context, "EXISTS %s",		/* 1 or 0 */
+				sreply = redis_exec(context, "EXISTS %s",		/* 1 or 0 */
 									  fmstate->singleton_key);
 				break;
 			case PG_REDIS_HASH_TABLE:
@@ -4695,7 +5049,7 @@ redisExecForeignInsert(EState *estate,
 					argvlen[3] = lat_len;
 					argv[4] = key_data;
 					argvlen[4] = key_len;
-					sreply = redisCommandArgv(context, 5, argv, argvlen);
+					sreply = redis_exec_argv(context, 5, argv, argvlen);
 				}
 				break;
 			default:
@@ -4768,7 +5122,7 @@ redisExecForeignInsert(EState *estate,
 			const char *argv[2] = {"EXISTS", key_data};
 			size_t		argvlen[2] = {6, key_len};
 
-			sreply = redisCommandArgv(context, 2, argv, argvlen);
+			sreply = redis_exec_argv(context, 2, argv, argvlen);
 			check_reply(sreply, context, RTYPE(REDIS_REPLY_INTEGER), ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
 						"failed checking key existence", NULL);
 
@@ -4881,7 +5235,7 @@ redisExecForeignInsert(EState *estate,
 					argvlen[2] = len;
 					argv[3] = "NX";
 					argvlen[3] = 2;
-					sreply = redisCommandArgv(context, 4, argv, argvlen);
+					sreply = redis_exec_argv(context, 4, argv, argvlen);
 					check_reply(sreply, context,
 								RTYPE(REDIS_REPLY_STATUS) | RTYPE(REDIS_REPLY_NIL),
 								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
@@ -4912,7 +5266,7 @@ redisExecForeignInsert(EState *estate,
 						get_datum_as_string(elements[i], elem_valtype,
 											&fmstate->p_flinfo[1],
 											&argv[2 + i], &argvlen[2 + i]);
-					sreply = redisCommandArgv(context, argc, argv, argvlen);
+					sreply = redis_exec_argv(context, argc, argv, argvlen);
 					check_reply(sreply, context, RTYPE(REDIS_REPLY_INTEGER),
 								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
 								"could not add set member", NULL);
@@ -4935,7 +5289,7 @@ redisExecForeignInsert(EState *estate,
 						get_datum_as_string(elements[i], elem_valtype,
 											&fmstate->p_flinfo[1],
 											&argv[2 + i], &argvlen[2 + i]);
-					sreply = redisCommandArgv(context, argc, argv, argvlen);
+					sreply = redis_exec_argv(context, argc, argv, argvlen);
 					check_reply(sreply, context, RTYPE(REDIS_REPLY_INTEGER),
 								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
 								"could not add value", NULL);
@@ -4958,7 +5312,7 @@ redisExecForeignInsert(EState *estate,
 						get_datum_as_string(elements[i], elem_valtype,
 											&fmstate->p_flinfo[1],
 											&argv[2 + i], &argvlen[2 + i]);
-					sreply = redisCommandArgv(context, argc, argv, argvlen);
+					sreply = redis_exec_argv(context, argc, argv, argvlen);
 					check_reply(sreply, context, RTYPE(REDIS_REPLY_INTEGER),
 								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
 								"could not add hash field", NULL);
@@ -5014,7 +5368,7 @@ redisExecForeignInsert(EState *estate,
 					 * instead of leaving a half-built key behind for the
 					 * retry to trip over.
 					 */
-					sreply = redisCommandArgv(context, zargc, zargv, zargvlen);
+					sreply = redis_exec_argv(context, zargc, zargv, zargvlen);
 					check_reply(sreply, context, RTYPE(REDIS_REPLY_INTEGER),
 								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
 								"could not add zset members", NULL);
@@ -5085,7 +5439,7 @@ redisExecForeignDelete(EState *estate,
 		switch (fmstate->table_type)
 		{
 			case PG_REDIS_SCALAR_TABLE:
-				reply = redisCommand(context, "DEL %s",
+				reply = redis_exec(context, "DEL %s",
 									 fmstate->singleton_key);
 				break;
 			case PG_REDIS_SET_TABLE:
@@ -5441,7 +5795,7 @@ redisExecForeignBatchInsert(EState *estate,
 		const char *argv[4] = {"SET", keys[sent], vals[sent], "NX"};
 		size_t		argvlen[4] = {3, key_lens[sent], val_lens[sent], 2};
 
-		if (redisAppendCommandArgv(context, 4, argv, argvlen) != REDIS_OK)
+		if (redis_append_argv(context, 4, argv, argvlen) != REDIS_OK)
 			break;
 	}
 
@@ -5449,7 +5803,7 @@ redisExecForeignBatchInsert(EState *estate,
 	{
 		for (got = 0; got < n; got++)
 		{
-			if (redisGetReply(context, (void **) &replies[got]) != REDIS_OK)
+			if (redis_get_reply(context, (void **) &replies[got]) != REDIS_OK)
 				break;
 		}
 	}
@@ -6031,7 +6385,7 @@ redisExecForeignUpdate(EState *estate,
 						argvlen[3] = newlat_len;
 						argv[4] = newkey_data;
 						argvlen[4] = newkey_len;
-						ereply = redisCommandArgv(context, 5, argv, argvlen);
+						ereply = redis_exec_argv(context, 5, argv, argvlen);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
 									"setting element %s", newkey);
@@ -6172,7 +6526,7 @@ redisExecForeignUpdate(EState *estate,
 				argvlen[3] = newlat_len;
 				argv[4] = key_data;
 				argvlen[4] = key_len;
-				ereply = redisCommandArgv(context, 5, argv, argvlen);
+				ereply = redis_exec_argv(context, 5, argv, argvlen);
 			}
 			else
 				elog(ERROR, "impossible update");		/* should not happen */
@@ -6300,7 +6654,7 @@ redisExecForeignUpdate(EState *estate,
 		 * every score before adding any member, so a bad score fails the
 		 * whole command and the staging key is never created.
 		 */
-		ereply = redisCommandArgv(context, argc, argv, argvlen);
+		ereply = redis_exec_argv(context, argc, argv, argvlen);
 		check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
 					failmsg, NULL);

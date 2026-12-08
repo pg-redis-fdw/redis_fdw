@@ -12,9 +12,9 @@
    "provides": {
       "redis_fdw": {
          "abstract": "Redis FDW for PostgreSQL 14+",
-         "file": "redis_fdw--2.0.sql",
+         "file": "redis_fdw--2.1.sql",
          "docfile": "README.md",
-         "version": "2.0.0"
+         "version": "2.1.0"
       }
    },
    "prereqs": {

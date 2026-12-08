@@ -33,7 +33,10 @@ failed=0
 
 while [ $# -gt 0 ]; do
 	case $1 in
-		--tag) tag=${2-}; shift 2 || shift ;;
+		--tag)
+			# an empty TAG would silently skip the tag check
+			[ -n "${2-}" ] || { echo "usage: $0 [--tag TAG]" >&2; exit 2; }
+			tag=$2; shift 2 ;;
 		*) echo "usage: $0 [--tag TAG]" >&2; exit 2 ;;
 	esac
 done
@@ -62,10 +65,20 @@ ext_meta=$(jq -r '.provides.redis_fdw.version // empty' "$meta")
 ext_file=$(jq -r '.provides.redis_fdw.file // empty' "$meta")
 code=$(sed -nE 's/^#define[[:space:]]+REDIS_FDW_RELEASE[[:space:]]+"([^"]*)".*/\1/p' "$root/redis_fdw.c")
 ext_control=$(sed -nE "s/^default_version[[:space:]]*=[[:space:]]*'([^']*)'.*/\1/p" "$root/redis_fdw.control")
-# the DATA assignment, with any backslash-continued lines joined on
-data=$(awk '/^DATA[[:space:]]*[:+]?=/ { on = 1 }
-            on { line = line " " $0; if ($0 !~ /\\$/) exit }
-            END { gsub(/\\/, " ", line); sub(/^[^=]*=/, "", line); print line }' "$root/Makefile")
+# the value of DATA: every "DATA =" or "DATA +=" line, with backslash-
+# continued lines joined on; a plain or ":=" assignment starts it over
+data=$(awk '
+	!cont && /^DATA[[:space:]]*(\+|:)?=/ {
+		if ($0 !~ /^DATA[[:space:]]*\+=/) val = ""
+		sub(/^[^=]*=/, "")
+		cont = 1
+	}
+	cont {
+		cont = /\\$/
+		sub(/\\$/, "")
+		val = val " " $0
+	}
+	END { print val }' "$root/Makefile")
 
 # 1. the release: META.json version against the C string
 if [ -z "$(major_minor "$release" full)" ]; then
@@ -79,6 +92,10 @@ fi
 # 2. the extension: META.json provides against the control file
 if [ -z "$ext_control" ]; then
 	fail "no default_version found in redis_fdw.control"
+elif [ -z "$(major_minor "$ext_control")" ]; then
+	fail "redis_fdw.control default_version is not major.minor: '$ext_control'"
+elif [ -z "$(major_minor "$ext_meta")" ]; then
+	fail "META.json provides.redis_fdw.version is not a version: '$ext_meta'"
 elif [ "$(major_minor "$ext_meta")" != "$(major_minor "$ext_control")" ]; then
 	fail "extension mismatch: META.json provides.redis_fdw.version '$ext_meta' vs redis_fdw.control default_version '$ext_control'"
 fi

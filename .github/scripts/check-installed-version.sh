@@ -29,7 +29,10 @@ failed=0
 
 while [ $# -gt 0 ]; do
 	case $1 in
-		--tag) tag=${2-}; shift 2 || shift ;;
+		--tag)
+			# an empty TAG would silently skip the tag check
+			[ -n "${2-}" ] || { echo "usage: $0 [--tag TAG]" >&2; exit 2; }
+			tag=$2; shift 2 ;;
 		*) echo "usage: $0 [--tag TAG]" >&2; exit 2 ;;
 	esac
 done

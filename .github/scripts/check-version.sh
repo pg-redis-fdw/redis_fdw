@@ -4,12 +4,17 @@
 #
 # There are two numbers, kept separate on purpose:
 #
-#   the release   - META.json "version" (e.g. 3.0.0), and the C constant
-#                   REDIS_FDW_CODE_VERSION returned by redis_fdw_version(),
-#                   which is major * 100 + minor (300)
-#   the extension - default_version in redis_fdw.control (e.g. 2.0), and
+#   the release   - META.json "version" (e.g. 3.0.0), and the C string
+#                   REDIS_FDW_RELEASE returned by redis_fdw_release(), which
+#                   must be identical
+#   the extension - default_version in redis_fdw.control (e.g. 2.1), and
 #                   META.json's provides.redis_fdw, which changes only when
-#                   the extension's SQL objects change
+#                   the extension's SQL objects change; redis_fdw_version()
+#                   and redis_fdw_sql_version() read it from the catalog, so
+#                   it has no C copy to check
+#
+# The extension's install script and an upgrade script to it must both
+# exist and be installed by the Makefile.
 #
 # Usage: check-version.sh [--tag TAG]
 #
@@ -55,21 +60,20 @@ meta="$root/META.json"
 release=$(jq -r '.version // empty' "$meta")
 ext_meta=$(jq -r '.provides.redis_fdw.version // empty' "$meta")
 ext_file=$(jq -r '.provides.redis_fdw.file // empty' "$meta")
-code=$(sed -nE 's/^#define[[:space:]]+REDIS_FDW_CODE_VERSION[[:space:]]+([0-9]+).*/\1/p' "$root/redis_fdw.c")
+code=$(sed -nE 's/^#define[[:space:]]+REDIS_FDW_RELEASE[[:space:]]+"([^"]*)".*/\1/p' "$root/redis_fdw.c")
 ext_control=$(sed -nE "s/^default_version[[:space:]]*=[[:space:]]*'([^']*)'.*/\1/p" "$root/redis_fdw.control")
 # the DATA assignment, with any backslash-continued lines joined on
 data=$(awk '/^DATA[[:space:]]*[:+]?=/ { on = 1 }
             on { line = line " " $0; if ($0 !~ /\\$/) exit }
             END { gsub(/\\/, " ", line); sub(/^[^=]*=/, "", line); print line }' "$root/Makefile")
 
-# 1. the release: META.json version against the C constant
-read -r maj min <<<"$(major_minor "$release" full)"
-if [ -z "${maj-}" ]; then
+# 1. the release: META.json version against the C string
+if [ -z "$(major_minor "$release" full)" ]; then
 	fail "META.json version is not major.minor.patch: '$release'"
-elif ! [[ $code =~ ^[0-9]+$ ]]; then
-	fail "expected one REDIS_FDW_CODE_VERSION #define in redis_fdw.c, found: '${code//$'\n'/, }'"
-elif [ "$((maj * 100 + min))" -ne "$((10#$code))" ]; then
-	fail "release mismatch: META.json version $release vs REDIS_FDW_CODE_VERSION $code (expected $((maj * 100 + min)))"
+elif [ -z "$code" ] || [ "$(wc -l <<<"$code")" -ne 1 ]; then
+	fail "expected one REDIS_FDW_RELEASE #define in redis_fdw.c, found: '${code//$'\n'/, }'"
+elif [ "$code" != "$release" ]; then
+	fail "release mismatch: META.json version $release vs REDIS_FDW_RELEASE $code"
 fi
 
 # 2. the extension: META.json provides against the control file
@@ -86,12 +90,24 @@ if [ -n "$ext_control" ]; then
 	[[ " $data " == *" $script "* ]] || fail "install script mismatch: $script vs Makefile DATA:$data"
 fi
 
-# 4. META.json names that same script
+# 4. an upgrade script to the default version exists and is installed, so
+#    existing installs can reach it with ALTER EXTENSION ... UPDATE
+if [ -n "$ext_control" ]; then
+	found=
+	for f in "$root"/redis_fdw--*--"$ext_control".sql; do
+		[ -f "$f" ] || continue
+		f=${f##*/}
+		[[ " $data " == *" $f "* ]] && found=$f && break
+	done
+	[ -n "$found" ] || fail "upgrade script mismatch: no redis_fdw--*--$ext_control.sql both present and in Makefile DATA:$data"
+fi
+
+# 5. META.json names that same script
 if [ -n "$ext_control" ] && [ "$ext_file" != "$script" ]; then
 	fail "provides file mismatch: META.json provides.redis_fdw.file '$ext_file' vs $script"
 fi
 
-# 5. a release tag names the release
+# 6. a release tag names the release
 if [ -n "$tag" ] && [ "$tag" != "v$release" ]; then
 	fail "tag mismatch: $tag vs v$release (from META.json)"
 fi

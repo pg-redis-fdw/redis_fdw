@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The release version (META.json "version", REDIS_FDW_CODE_VERSION) and the
+  # The release version (META.json "version", REDIS_FDW_RELEASE) and the
   # SQL extension version (redis_fdw.control, META.json provides) are kept by
   # hand, and once drifted unnoticed for over a year. This checks each pair
   # agrees. It is independent of the test matrix, so a version mismatch does

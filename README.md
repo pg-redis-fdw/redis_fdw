@@ -169,7 +169,12 @@ A connection is cached for the session and authenticated only when it is
 opened. Before reusing a cached one, `redis_fdw` checks that its socket is
 still there — it polls it, with no wait. It used to send a `PING`, which also
 proved the connection could still *run commands*; that cost a network round
-trip before every statement, so it is gone. A connection whose socket is fine
+trip before every statement, so it is gone. The poll cannot see a close that
+has not reached this host yet — the server's close still in flight, or a
+connection a NAT or firewall dropped without a word — so when the first
+command sent on a reused connection fails, the connection is re-opened and
+that command sent once more. A command that fails later in the transaction is
+not resent: its error is reported. A connection whose socket is fine
 but which Redis will no longer accept commands on — an ACL rule changed or a
 permission revoked under it, a server answering `-READONLY`/`-MASTERDOWN`
 after a failover — is therefore reported healthy and reused, and the Redis

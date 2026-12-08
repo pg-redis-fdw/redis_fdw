@@ -615,6 +615,11 @@ static redisReply *redis_authenticate(redisContext *context,
 static redisContext *redis_get_connection(redisTableOptions *options);
 static RedisConnCacheEntry *redis_find_cache_entry(redisContext *context);
 static void redis_forget_entry(RedisConnCacheEntry *entry);
+static redisContext *redis_open_connection(redisTableOptions *options,
+										   char **err);
+static bool redis_credentials_match(RedisConnCacheEntry *entry,
+									redisTableOptions *options);
+static void redis_defer_free(redisContext *context);
 static bool redis_start_session(redisContext *context, const char *username,
 								const char *password, int database,
 								char **session_err);
@@ -1036,8 +1041,7 @@ redis_get_connection(redisTableOptions *options)
 	RedisConnCacheEntry *entry;
 	bool		found;
 	redisContext *context;
-	char	   *session_err;
-	struct timeval timeout = {1, 500000};
+	char	   *err;
 
 	redis_conn_cache_init();
 
@@ -1054,6 +1058,32 @@ redis_get_connection(redisTableOptions *options)
 		entry->replay = NULL;
 		entry->username = NULL;
 		entry->password = NULL;
+	}
+
+	if (found && entry->context &&
+		!redis_credentials_match(entry, options))
+	{
+		/*
+		 * The key holds the username and password truncated to fit, so two
+		 * user mappings that differ only past that point share an entry. The
+		 * connection in it was authenticated with the other one's
+		 * credentials, and must not serve this one: a password this mapping
+		 * does not have would be accepted on its behalf. Nor can it be
+		 * dropped for this one, as the other may be holding it in this very
+		 * transaction. So this mapping gets a connection of its own, kept
+		 * out of the cache and freed at end of transaction - opened again on
+		 * every checkout, in a case that should never arise.
+		 */
+		context = redis_open_connection(options, &err);
+
+		if (!context)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+					 errmsg("%s", err)));
+
+		redis_defer_free(context);
+
+		return context;
 	}
 
 	if (found && entry->context)
@@ -1083,30 +1113,14 @@ redis_get_connection(redisTableOptions *options)
 		redis_discard_connection(entry->context);
 	}
 
-	context = redisConnectWithTimeout(
-		options->address ? options->address : "127.0.0.1",
-		options->port ? options->port : 6379,
-		timeout);
+	context = redis_open_connection(options, &err);
 
-	if (context->err)
+	if (!context)
 	{
-		char	   *errstr = pstrdup(context->errstr);
-
-		redisFree(context);
 		redis_forget_entry(entry);
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("failed to connect to Redis: %s", errstr)));
-	}
-
-	if (!redis_start_session(context, options->username, options->password,
-							 options->database, &session_err))
-	{
-		redisFree(context);
-		redis_forget_entry(entry);
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("%s", session_err)));
+				 errmsg("%s", err)));
 	}
 
 	if (entry->username)
@@ -1123,6 +1137,74 @@ redis_get_connection(redisTableOptions *options)
 	entry->invalidated = false;
 
 	return context;
+}
+
+/*
+ * redis_open_connection
+ *		Connect, authenticate and select the database.
+ *
+ *		Returns the new connection, or NULL with *err set to the whole message.
+ */
+static redisContext *
+redis_open_connection(redisTableOptions *options, char **err)
+{
+	redisContext *context;
+	struct timeval timeout = {1, 500000};
+
+	context = redisConnectWithTimeout(
+		options->address ? options->address : "127.0.0.1",
+		options->port ? options->port : 6379,
+		timeout);
+
+	if (context->err)
+	{
+		*err = psprintf("failed to connect to Redis: %s", context->errstr);
+		redisFree(context);
+		return NULL;
+	}
+
+	if (!redis_start_session(context, options->username, options->password,
+							 options->database, err))
+	{
+		redisFree(context);
+		return NULL;
+	}
+
+	return context;
+}
+
+/*
+ * redis_credentials_match
+ *		Whether a cache entry's connection was opened with exactly the
+ *		username and password these options give, not just with the same
+ *		truncated key. A missing value and an empty one differ: an empty
+ *		password is still sent.
+ */
+static bool
+redis_credentials_match(RedisConnCacheEntry *entry, redisTableOptions *options)
+{
+	if ((entry->username == NULL) != (options->username == NULL) ||
+		(entry->username && strcmp(entry->username, options->username) != 0))
+		return false;
+
+	if ((entry->password == NULL) != (options->password == NULL) ||
+		(entry->password && strcmp(entry->password, options->password) != 0))
+		return false;
+
+	return true;
+}
+
+/*
+ * redis_defer_free
+ *		Free a connection at end of transaction, with the discarded ones.
+ */
+static void
+redis_defer_free(redisContext *context)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
+
+	RedisDeadContexts = lappend(RedisDeadContexts, context);
+	MemoryContextSwitchTo(oldcxt);
 }
 
 /*
@@ -1191,14 +1273,11 @@ static void
 redis_discard_connection(redisContext *context)
 {
 	RedisConnCacheEntry *entry = redis_find_cache_entry(context);
-	MemoryContext oldcxt;
 
 	if (!entry || !entry->context)
 		return;
 
-	oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
-	RedisDeadContexts = lappend(RedisDeadContexts, entry->context);
-	MemoryContextSwitchTo(oldcxt);
+	redis_defer_free(entry->context);
 
 	redis_set_unproven(entry, false);
 	entry->context = NULL;

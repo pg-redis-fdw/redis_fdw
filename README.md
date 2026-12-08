@@ -324,7 +324,10 @@ CREATE FOREIGN TABLE mygeo (value text, lat double precision, long double precis
     SERVER redis_server
     OPTIONS (database '0', tabletype 'geo', singleton_key 'mygeo');
 
-INSERT INTO mygeo (value, lat, long) VALUES ('Palermo', 38.115556, 13.361389);
+INSERT INTO mygeo (value, lat, long) VALUES
+	('Palermo', 38.115556, 13.361389),
+	('Catania', 37.502669, 15.087269),
+	('Ravenna', 44.416111, 12.201666);
 
 SELECT * FROM mygeo;
 ```
@@ -334,7 +337,10 @@ CREATE FOREIGN TABLE mygeo_ewkt (value text, point text)
     SERVER redis_server
     OPTIONS (database '0', tabletype 'geo', singleton_key 'mygeo_ewkt');
 
-INSERT INTO mygeo_ewkt (value, point) VALUES ('Palermo', 'SRID=4326;POINT(13.361389 38.115556)');
+INSERT INTO mygeo_ewkt (value, point) VALUES
+	('Palermo', 'SRID=4326;POINT(13.361389 38.115556)'),
+	('Catania', 'SRID=4326;POINT(15.087269 37.502669)'),
+	('Ravenna', 'SRID=4326;POINT(12.201666 44.416111)');
 
 SELECT value, point::geometry FROM mygeo_ewkt;
 

@@ -83,15 +83,20 @@
 #include "utils/syscache.h"
 #include "storage/ipc.h"
 
-PG_MODULE_MAGIC;
-
 /*
- * The release (distribution) version, returned by redis_fdw_release().  It
- * must equal the "version" in META.json, which CI checks.  The SQL extension
- * version is not kept in C: redis_fdw_version() and redis_fdw_sql_version()
- * read the installed one from pg_extension.
+ * The release (distribution) version, returned by redis_fdw_release() and,
+ * on PostgreSQL 18 and later, by pg_get_loaded_modules().  It must equal the
+ * "version" in META.json, which CI checks.  The SQL extension version is not
+ * kept in C: redis_fdw_version() and redis_fdw_sql_version() read the
+ * installed one from pg_extension.
  */
 #define REDIS_FDW_RELEASE "3.0.0"
+
+#if PG_VERSION_NUM >= 180000
+PG_MODULE_MAGIC_EXT(.name = "redis_fdw", .version = REDIS_FDW_RELEASE);
+#else
+PG_MODULE_MAGIC;
+#endif
 
 #define PROCID_TEXTEQ 67
 

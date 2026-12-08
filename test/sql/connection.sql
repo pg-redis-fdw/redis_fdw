@@ -285,6 +285,67 @@ exception when others then
 end
 $$;
 
+-- Two user mappings whose passwords agree in their first 255 bytes, more than
+-- the connection cache key holds, so both map to one cache entry. The second
+-- password is wrong. It must still be refused, though the first mapping has a
+-- connection under the same key, both in a later statement and inside the
+-- transaction that holds that connection - not handed the connection the
+-- right password opened.
+
+\! redis-cli ACL SETUSER fdwlong reset on ">$(head -c 255 /dev/zero | tr '\0' x)A" '~*' '+@all' > /dev/null
+
+create server acllong foreign data wrapper redis_fdw;
+create server acllongbad foreign data wrapper redis_fdw;
+
+do $$
+begin
+  execute format('create user mapping for public server acllong
+                  options (username %L, password %L)',
+                 'fdwlong', repeat('x', 255) || 'A');
+  execute format('create user mapping for public server acllongbad
+                  options (username %L, password %L)',
+                 'fdwlong', repeat('x', 255) || 'B');
+end
+$$;
+
+create foreign table db15_acllong(key text, value text)
+       server acllong
+       options (database '15', tablekeyprefix 'acltest_');
+
+create foreign table db15_acllongbad(key text, value text)
+       server acllongbad
+       options (database '15', tablekeyprefix 'acltest_');
+
+select * from db15_acllong;
+
+do $$
+begin
+  perform * from db15_acllongbad;
+  raise notice 'unexpectedly connected with the wrong long password';
+exception when others then
+  raise notice 'wrong long password refused';
+end
+$$;
+
+begin;
+select * from db15_acllong;
+do $$
+begin
+  perform * from db15_acllongbad;
+  raise notice 'unexpectedly connected with the wrong long password';
+exception when others then
+  raise notice 'wrong long password refused';
+end
+$$;
+select * from db15_acllong;
+commit;
+
+drop foreign table db15_acllong;
+drop foreign table db15_acllongbad;
+drop server acllong cascade;
+drop server acllongbad cascade;
+\! redis-cli ACL DELUSER fdwlong > /dev/null
+
 -- A value command the server refuses must raise, not read as an empty table.
 -- This is issue #84, and the ACL user above is what makes it testable: the
 -- same user, re-provisioned with SCAN permitted and GET denied, finds every

@@ -73,6 +73,8 @@
 #include "optimizer/restrictinfo.h"
 #include "parser/parsetree.h"
 #include "storage/fd.h"
+#include "common/cryptohash.h"
+#include "common/sha2.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -396,13 +398,21 @@ typedef struct RedisFdwModifyState
  */
 #define REDIS_CONN_CACHE_SIZE 32
 
+/*
+ * The username and password go into the key as a SHA-256 digest, not as
+ * text: copied into fixed-size fields they would be truncated, and two user
+ * mappings that differed only past that point would share an entry - and the
+ * second be handed the connection the first's password opened. A digest
+ * takes the whole of both, in fixed space, and a collision cannot be found.
+ * The address needs no such treatment: no host name that can be connected to
+ * is longer than 253 bytes.
+ */
 typedef struct RedisConnCacheKey
 {
 	char		address[256];
 	int			port;
-	char		username[256];
-	char		password[256];
 	int			database;
+	uint8		credentials[PG_SHA256_DIGEST_LENGTH];
 } RedisConnCacheKey;
 
 typedef struct RedisConnCacheEntry
@@ -419,8 +429,8 @@ typedef struct RedisConnCacheEntry
 
 	/*
 	 * What the connection was opened with, for redis_get_reply to open it
-	 * again: the key holds the same, but truncated to fit. In
-	 * CacheMemoryContext; NULL when not given.
+	 * again: the key holds only a digest of them. In CacheMemoryContext;
+	 * NULL when not given.
 	 */
 	char	   *username;
 	char	   *password;
@@ -615,6 +625,11 @@ static redisReply *redis_authenticate(redisContext *context,
 static redisContext *redis_get_connection(redisTableOptions *options);
 static RedisConnCacheEntry *redis_find_cache_entry(redisContext *context);
 static void redis_forget_entry(RedisConnCacheEntry *entry);
+static void redis_hash_credentials(uint8 *digest, const char *username,
+								   const char *password);
+static redisContext *redis_open_connection(redisTableOptions *options,
+										   char **err);
+static void redis_defer_free(redisContext *context);
 static bool redis_start_session(redisContext *context, const char *username,
 								const char *password, int database,
 								char **session_err);
@@ -891,13 +906,51 @@ redis_build_cache_key(RedisConnCacheKey *key, redisTableOptions *options)
 
 	key->port = options->port ? options->port : 6379;
 
-	if (options->username)
-		strlcpy(key->username, options->username, sizeof(key->username));
-
-	if (options->password)
-		strlcpy(key->password, options->password, sizeof(key->password));
-
 	key->database = options->database;
+
+	redis_hash_credentials(key->credentials, options->username,
+						   options->password);
+}
+
+/*
+ * redis_hash_credentials
+ *		SHA-256 of a username and password, for the connection cache key.
+ *
+ *		Each value is hashed as a presence byte, then its length and bytes,
+ *		so that no two different pairs give the same input: not "ab" and "c"
+ *		against "a" and "bc", nor a missing password against an empty one,
+ *		which is still sent.
+ */
+static void
+redis_hash_credentials(uint8 *digest, const char *username,
+					   const char *password)
+{
+	const char *values[2] = {username, password};
+	pg_cryptohash_ctx *ctx;
+	bool		ok;
+
+	ctx = pg_cryptohash_create(PG_SHA256);
+	ok = ctx != NULL && pg_cryptohash_init(ctx) == 0;
+
+	for (int i = 0; ok && i < 2; i++)
+	{
+		uint8		present = values[i] != NULL;
+		uint32		len = present ? (uint32) strlen(values[i]) : 0;
+
+		ok = pg_cryptohash_update(ctx, &present, sizeof(present)) == 0 &&
+			pg_cryptohash_update(ctx, (const uint8 *) &len, sizeof(len)) == 0 &&
+			(len == 0 ||
+			 pg_cryptohash_update(ctx, (const uint8 *) values[i], len) == 0);
+	}
+
+	ok = ok && pg_cryptohash_final(ctx, digest, PG_SHA256_DIGEST_LENGTH) == 0;
+
+	pg_cryptohash_free(ctx);
+
+	if (!ok)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+				 errmsg("could not hash the Redis connection credentials")));
 }
 
 /*
@@ -1036,8 +1089,7 @@ redis_get_connection(redisTableOptions *options)
 	RedisConnCacheEntry *entry;
 	bool		found;
 	redisContext *context;
-	char	   *session_err;
-	struct timeval timeout = {1, 500000};
+	char	   *err;
 
 	redis_conn_cache_init();
 
@@ -1083,30 +1135,14 @@ redis_get_connection(redisTableOptions *options)
 		redis_discard_connection(entry->context);
 	}
 
-	context = redisConnectWithTimeout(
-		options->address ? options->address : "127.0.0.1",
-		options->port ? options->port : 6379,
-		timeout);
+	context = redis_open_connection(options, &err);
 
-	if (context->err)
+	if (!context)
 	{
-		char	   *errstr = pstrdup(context->errstr);
-
-		redisFree(context);
 		redis_forget_entry(entry);
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("failed to connect to Redis: %s", errstr)));
-	}
-
-	if (!redis_start_session(context, options->username, options->password,
-							 options->database, &session_err))
-	{
-		redisFree(context);
-		redis_forget_entry(entry);
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-				 errmsg("%s", session_err)));
+				 errmsg("%s", err)));
 	}
 
 	if (entry->username)
@@ -1123,6 +1159,53 @@ redis_get_connection(redisTableOptions *options)
 	entry->invalidated = false;
 
 	return context;
+}
+
+/*
+ * redis_open_connection
+ *		Connect, authenticate and select the database.
+ *
+ *		Returns the new connection, or NULL with *err set to the whole message.
+ */
+static redisContext *
+redis_open_connection(redisTableOptions *options, char **err)
+{
+	redisContext *context;
+	struct timeval timeout = {1, 500000};
+
+	context = redisConnectWithTimeout(
+		options->address ? options->address : "127.0.0.1",
+		options->port ? options->port : 6379,
+		timeout);
+
+	if (context->err)
+	{
+		*err = psprintf("failed to connect to Redis: %s", context->errstr);
+		redisFree(context);
+		return NULL;
+	}
+
+	if (!redis_start_session(context, options->username, options->password,
+							 options->database, err))
+	{
+		redisFree(context);
+		return NULL;
+	}
+
+	return context;
+}
+
+/*
+ * redis_defer_free
+ *		Free a connection at end of transaction, with the discarded ones.
+ */
+static void
+redis_defer_free(redisContext *context)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
+
+	RedisDeadContexts = lappend(RedisDeadContexts, context);
+	MemoryContextSwitchTo(oldcxt);
 }
 
 /*
@@ -1191,14 +1274,11 @@ static void
 redis_discard_connection(redisContext *context)
 {
 	RedisConnCacheEntry *entry = redis_find_cache_entry(context);
-	MemoryContext oldcxt;
 
 	if (!entry || !entry->context)
 		return;
 
-	oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
-	RedisDeadContexts = lappend(RedisDeadContexts, entry->context);
-	MemoryContextSwitchTo(oldcxt);
+	redis_defer_free(entry->context);
 
 	redis_set_unproven(entry, false);
 	entry->context = NULL;

@@ -188,6 +188,24 @@ skipped exactly as a key of the wrong type is. Fix the Redis side, then force
 a fresh connection by ending the session or by altering the server or the user
 mapping, either of which drops every cached connection at end of transaction.
 
+## Security
+
+- **Grant `USAGE ON FOREIGN DATA WRAPPER redis_fdw` only to trusted roles.**
+  It lets a role create servers, and a server names any address and port, so
+  such a role can make the database server open a connection to any host it
+  can reach and send Redis commands there. Unlike `postgres_fdw`, `redis_fdw`
+  has no superuser-only options and does not require non-superusers to give a
+  password.
+- **A Redis the database host can reach without a password is open to that
+  role**, even one listening only on localhost, out of reach of the role
+  itself. It is also open to every role that can use a foreign table on a
+  server pointing at it.
+- To give roles a Redis without letting them choose which one, create the
+  server and its user mappings yourself and grant `USAGE ON FOREIGN SERVER`,
+  as in the [example below](#grant-usage-on-foreign-server-to-normal-user-in-postgresql).
+  Holding `USAGE` on a server lets a role create foreign tables on it, but not
+  change its address or port.
+
 ## CREATE FOREIGN TABLE options
 
 `redis_fdw` accepts the following table-level options via the

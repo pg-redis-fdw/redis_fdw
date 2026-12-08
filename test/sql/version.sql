@@ -14,6 +14,22 @@ select redis_fdw_version();
 select redis_fdw_release() ~ '^[0-9]+\.[0-9]+\.[0-9]+$' as release_is_semver;
 -- the hiredis version depends on the installed library, so only its sign
 select redis_fdw_hiredis_version() > 0 as hiredis_version_positive;
+-- on PostgreSQL 18 and later the library also reports the release to
+-- pg_get_loaded_modules(); the query runs dynamically because older servers
+-- don't have that function, and it prints nothing unless they disagree
+do $$
+declare
+  v text;
+begin
+  if current_setting('server_version_num')::int >= 180000 then
+    execute $q$select version from pg_get_loaded_modules()
+                where module_name = 'redis_fdw'$q$ into v;
+    if v is distinct from redis_fdw_release() then
+      raise exception 'pg_get_loaded_modules() reports % for redis_fdw, but redis_fdw_release() is %',
+        coalesce(v, 'no version'), redis_fdw_release();
+    end if;
+  end if;
+end $$;
 
 -- a 2.0 install, as left by an older release, then updated
 drop extension redis_fdw;

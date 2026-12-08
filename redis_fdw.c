@@ -73,6 +73,8 @@
 #include "optimizer/restrictinfo.h"
 #include "parser/parsetree.h"
 #include "storage/fd.h"
+#include "common/cryptohash.h"
+#include "common/sha2.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -396,13 +398,21 @@ typedef struct RedisFdwModifyState
  */
 #define REDIS_CONN_CACHE_SIZE 32
 
+/*
+ * The username and password go into the key as a SHA-256 digest, not as
+ * text: copied into fixed-size fields they would be truncated, and two user
+ * mappings that differed only past that point would share an entry - and the
+ * second be handed the connection the first's password opened. A digest
+ * takes the whole of both, in fixed space, and a collision cannot be found.
+ * The address needs no such treatment: no host name that can be connected to
+ * is longer than 253 bytes.
+ */
 typedef struct RedisConnCacheKey
 {
 	char		address[256];
 	int			port;
-	char		username[256];
-	char		password[256];
 	int			database;
+	uint8		credentials[PG_SHA256_DIGEST_LENGTH];
 } RedisConnCacheKey;
 
 typedef struct RedisConnCacheEntry
@@ -419,8 +429,8 @@ typedef struct RedisConnCacheEntry
 
 	/*
 	 * What the connection was opened with, for redis_get_reply to open it
-	 * again: the key holds the same, but truncated to fit. In
-	 * CacheMemoryContext; NULL when not given.
+	 * again: the key holds only a digest of them. In CacheMemoryContext;
+	 * NULL when not given.
 	 */
 	char	   *username;
 	char	   *password;
@@ -615,10 +625,10 @@ static redisReply *redis_authenticate(redisContext *context,
 static redisContext *redis_get_connection(redisTableOptions *options);
 static RedisConnCacheEntry *redis_find_cache_entry(redisContext *context);
 static void redis_forget_entry(RedisConnCacheEntry *entry);
+static void redis_hash_credentials(uint8 *digest, const char *username,
+								   const char *password);
 static redisContext *redis_open_connection(redisTableOptions *options,
 										   char **err);
-static bool redis_credentials_match(RedisConnCacheEntry *entry,
-									redisTableOptions *options);
 static void redis_defer_free(redisContext *context);
 static bool redis_start_session(redisContext *context, const char *username,
 								const char *password, int database,
@@ -896,13 +906,51 @@ redis_build_cache_key(RedisConnCacheKey *key, redisTableOptions *options)
 
 	key->port = options->port ? options->port : 6379;
 
-	if (options->username)
-		strlcpy(key->username, options->username, sizeof(key->username));
-
-	if (options->password)
-		strlcpy(key->password, options->password, sizeof(key->password));
-
 	key->database = options->database;
+
+	redis_hash_credentials(key->credentials, options->username,
+						   options->password);
+}
+
+/*
+ * redis_hash_credentials
+ *		SHA-256 of a username and password, for the connection cache key.
+ *
+ *		Each value is hashed as a presence byte, then its length and bytes,
+ *		so that no two different pairs give the same input: not "ab" and "c"
+ *		against "a" and "bc", nor a missing password against an empty one,
+ *		which is still sent.
+ */
+static void
+redis_hash_credentials(uint8 *digest, const char *username,
+					   const char *password)
+{
+	const char *values[2] = {username, password};
+	pg_cryptohash_ctx *ctx;
+	bool		ok;
+
+	ctx = pg_cryptohash_create(PG_SHA256);
+	ok = ctx != NULL && pg_cryptohash_init(ctx) == 0;
+
+	for (int i = 0; ok && i < 2; i++)
+	{
+		uint8		present = values[i] != NULL;
+		uint32		len = present ? (uint32) strlen(values[i]) : 0;
+
+		ok = pg_cryptohash_update(ctx, &present, sizeof(present)) == 0 &&
+			pg_cryptohash_update(ctx, (const uint8 *) &len, sizeof(len)) == 0 &&
+			(len == 0 ||
+			 pg_cryptohash_update(ctx, (const uint8 *) values[i], len) == 0);
+	}
+
+	ok = ok && pg_cryptohash_final(ctx, digest, PG_SHA256_DIGEST_LENGTH) == 0;
+
+	pg_cryptohash_free(ctx);
+
+	if (!ok)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
+				 errmsg("could not hash the Redis connection credentials")));
 }
 
 /*
@@ -1060,32 +1108,6 @@ redis_get_connection(redisTableOptions *options)
 		entry->password = NULL;
 	}
 
-	if (found && entry->context &&
-		!redis_credentials_match(entry, options))
-	{
-		/*
-		 * The key holds the username and password truncated to fit, so two
-		 * user mappings that differ only past that point share an entry. The
-		 * connection in it was authenticated with the other one's
-		 * credentials, and must not serve this one: a password this mapping
-		 * does not have would be accepted on its behalf. Nor can it be
-		 * dropped for this one, as the other may be holding it in this very
-		 * transaction. So this mapping gets a connection of its own, kept
-		 * out of the cache and freed at end of transaction - opened again on
-		 * every checkout, in a case that should never arise.
-		 */
-		context = redis_open_connection(options, &err);
-
-		if (!context)
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-					 errmsg("%s", err)));
-
-		redis_defer_free(context);
-
-		return context;
-	}
-
 	if (found && entry->context)
 	{
 		/*
@@ -1171,27 +1193,6 @@ redis_open_connection(redisTableOptions *options, char **err)
 	}
 
 	return context;
-}
-
-/*
- * redis_credentials_match
- *		Whether a cache entry's connection was opened with exactly the
- *		username and password these options give, not just with the same
- *		truncated key. A missing value and an empty one differ: an empty
- *		password is still sent.
- */
-static bool
-redis_credentials_match(RedisConnCacheEntry *entry, redisTableOptions *options)
-{
-	if ((entry->username == NULL) != (options->username == NULL) ||
-		(entry->username && strcmp(entry->username, options->username) != 0))
-		return false;
-
-	if ((entry->password == NULL) != (options->password == NULL) ||
-		(entry->password && strcmp(entry->password, options->password) != 0))
-		return false;
-
-	return true;
 }
 
 /*

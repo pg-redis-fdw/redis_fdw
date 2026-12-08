@@ -134,6 +134,9 @@ jobs:
             .github/scripts/check-installed-version.sh
           fi
 
+      - name: Test the installed version check itself
+        run: bash .github/scripts/test-check-installed-version.sh
+
       # Record what we are actually testing against. The expected files are
       # compared byte for byte, and some of them assert text and ordering that
       # the server chooses, so a distro server upgrade can turn the suite red

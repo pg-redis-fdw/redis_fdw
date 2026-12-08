@@ -3,7 +3,8 @@
 # Tests for check-version.sh. Each case copies the files the check reads
 # into a scratch directory, breaks (or deliberately doesn't break) one of
 # them, and checks the exit status. A failing case must also say why on
-# stderr.
+# stderr: a usage error (exit 2) with a usage line, a mismatch (exit 1)
+# with a "version check:" line.
 
 set -u
 
@@ -29,8 +30,11 @@ run_case()
 	if [ "$status" -ne "$expected" ]; then
 		echo "not ok - $name: exit $status, expected $expected${err:+ ($err)}"
 		failures=$((failures + 1))
-	elif [ "$expected" -ne 0 ] && ! grep -q '^version check: ' <<<"$err"; then
+	elif [ "$expected" -eq 1 ] && ! grep -q '^version check: ' <<<"$err"; then
 		echo "not ok - $name: failed without a 'version check:' message"
+		failures=$((failures + 1))
+	elif [ "$expected" -eq 2 ] && ! grep -q '^usage: ' <<<"$err"; then
+		echo "not ok - $name: failed without a usage message"
 		failures=$((failures + 1))
 	else
 		echo "ok - $name"
@@ -61,6 +65,16 @@ run_case upgrade_missing 1 'rm redis_fdw--2.0--2.1.sql'
 run_case upgrade_not_in_data 1 "sed -i 's/ redis_fdw--2.0--2.1.sql//' Makefile"
 run_case upgrade_wrong_source 1 "mv redis_fdw--2.0--2.1.sql redis_fdw--1.0--2.1.sql; sed -i 's/redis_fdw--2.0--2.1.sql/redis_fdw--1.0--2.1.sql/' Makefile"
 run_case provides_version 1 "set_meta '.provides.redis_fdw.version = \"2.0.0\"'"
+
+run_case tag_empty       2 ':' --tag ''
+run_case tag_no_value    2 ':' --tag
+# both extension versions malformed the same way, with every script
+# renamed to match, so only the major.minor check can catch it
+run_case ext_version_malformed 1 "for f in redis_fdw--2.1.sql redis_fdw--2.0--2.1.sql; do mv \$f \${f%2.1.sql}two.sql; done; sed -i 's/2\.1\.sql/two.sql/g' Makefile; sed -i \"s/^default_version = .*/default_version = 'two'/\" redis_fdw.control; set_meta '.provides.redis_fdw.version = \"two\" | .provides.redis_fdw.file = \"redis_fdw--two.sql\"'"
+# a script listed on a later DATA += line still counts as installed
+run_case data_plus_equals 0 "sed -i 's/ redis_fdw--2.0--2.1.sql//' Makefile; printf 'DATA += redis_fdw--2.0--2.1.sql\\n' >> Makefile"
+# and a later DATA = starts the list over
+run_case data_reassigned 1 "printf 'DATA = redis_fdw--1.0.sql\\n' >> Makefile"
 
 # Not a scratch copy: the real tree, checked from an unrelated directory
 # with no override, so the script has to find the repository itself.

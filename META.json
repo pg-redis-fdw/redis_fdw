@@ -1,45 +1,48 @@
 {
    "name": "redis_fdw",
    "abstract": "Redis FDW for PostgreSQL 14+",
-   "description": "This extension implements a Foreign Data Wrapper for Redis. It is supported on PostgreSQL 14 and above.",
-   "version": "2.0.0",
+   "description": "This extension implements a Foreign Data Wrapper for Redis and Valkey. It is supported on PostgreSQL 14 and above.",
+   "version": "3.0.0",
+   "release_status": "stable",
    "maintainer": [
-      "Dave Page <dpage@pgadmin.org>"
+      "Dave Page <dpage@pgadmin.org>",
+      "Andrew Dunstan <andrew@dunslane.net>"
    ],
    "license": "postgresql",
    "provides": {
       "redis_fdw": {
          "abstract": "Redis FDW for PostgreSQL 14+",
-         "file": "redis_fdw--2.0.sql",
-         "docfile": "README",
-         "version": "2.0.0"
+         "file": "redis_fdw--2.1.sql",
+         "docfile": "README.md",
+         "version": "2.1.0"
       }
    },
    "prereqs": {
       "runtime": {
          "requires": {
-            "PostgreSQL": "14.0"
+            "PostgreSQL": "14.0.0"
          }
       }
    },
    "resources": {
       "bugtracker": {
-         "web": "https://github.com/dpage/redis_fdw/issues"
+         "web": "https://github.com/pg-redis-fdw/redis_fdw/issues"
       },
       "repository": {
-        "url":  "git://github.com/dpage/redis_fdw.git",
-        "web":  "http://github.com/dpage/redis_fdw/",
-        "type": "git"
+         "url": "https://github.com/pg-redis-fdw/redis_fdw.git",
+         "web": "https://github.com/pg-redis-fdw/redis_fdw",
+         "type": "git"
       }
    },
-   "generated_by": "Dave Page",
+   "generated_by": "Andrew Dunstan",
    "meta-spec": {
-      "version": "2.0.0",
-      "url": "http://pgxn.org/meta/spec.txt"
+      "version": "1.0.0",
+      "url": "https://pgxn.org/meta/spec.txt"
    },
    "tags": [
       "fdw",
       "redis",
+      "valkey",
       "foreign data wrapper"
    ]
 }

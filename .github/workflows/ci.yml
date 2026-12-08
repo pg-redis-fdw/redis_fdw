@@ -3,6 +3,9 @@ name: CI
 on:
   push:
     branches: [master]
+    # A release tag gets the full run too, and the version job then also
+    # checks that the tag names the version META.json declares.
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -17,6 +20,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The release version (META.json "version", REDIS_FDW_RELEASE) and the
+  # SQL extension version (redis_fdw.control, META.json provides) are kept by
+  # hand, and once drifted unnoticed for over a year. This checks each pair
+  # agrees. It is independent of the test matrix, so a version mismatch does
+  # not hide test results.
+  version:
+    name: Version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Test the version check itself
+        run: bash .github/scripts/test-check-version.sh
+
+      - name: Check the version numbers agree
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then
+            .github/scripts/check-version.sh --tag "$GITHUB_REF_NAME"
+          else
+            .github/scripts/check-version.sh
+          fi
+
   test:
     name: PostgreSQL ${{ matrix.pg }}
     runs-on: ubuntu-latest
@@ -95,6 +121,18 @@ jobs:
 
       - name: Create a superuser role for the CI user
         run: sudo -u postgres createuser -s "$(whoami)"
+
+      # The version job checks the source files against each other; this
+      # checks the built and installed functions against META.json, the
+      # control file and, on a release tag, the tag, which only a real
+      # install can show.
+      - name: Check the installed version functions
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then
+            .github/scripts/check-installed-version.sh --tag "$GITHUB_REF_NAME"
+          else
+            .github/scripts/check-installed-version.sh
+          fi
 
       # Record what we are actually testing against. The expected files are
       # compared byte for byte, and some of them assert text and ordering that

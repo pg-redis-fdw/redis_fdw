@@ -34,11 +34,14 @@
 
 
 #include "funcapi.h"
+#include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/reloptions.h"
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/xact.h"
+#include "catalog/indexing.h"
+#include "catalog/pg_extension.h"
 #include "catalog/pg_foreign_server.h"
 #include "catalog/pg_foreign_table.h"
 #include "catalog/pg_user_mapping.h"
@@ -72,6 +75,7 @@
 #include "storage/fd.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
@@ -82,11 +86,12 @@
 PG_MODULE_MAGIC;
 
 /*
- * Code version is updated at new release.
- * The last two digits are the minor version, whilst the leading digits should
- * match the SQL API major version, e.g. 2 for 2.x.
+ * The release (distribution) version, returned by redis_fdw_release().  It
+ * must equal the "version" in META.json, which CI checks.  The SQL extension
+ * version is not kept in C: redis_fdw_version() and redis_fdw_sql_version()
+ * read the installed one from pg_extension.
  */
-#define REDIS_FDW_CODE_VERSION  201
+#define REDIS_FDW_RELEASE "3.0.0"
 
 #define PROCID_TEXTEQ 67
 
@@ -421,11 +426,15 @@ extern Datum redis_fdw_handler(PG_FUNCTION_ARGS);
 extern Datum redis_fdw_validator(PG_FUNCTION_ARGS);
 extern Datum redis_fdw_version(PG_FUNCTION_ARGS);
 extern Datum redis_fdw_hiredis_version(PG_FUNCTION_ARGS);
+extern Datum redis_fdw_sql_version(PG_FUNCTION_ARGS);
+extern Datum redis_fdw_release(PG_FUNCTION_ARGS);
 
 PG_FUNCTION_INFO_V1(redis_fdw_handler);
 PG_FUNCTION_INFO_V1(redis_fdw_validator);
 PG_FUNCTION_INFO_V1(redis_fdw_version);
 PG_FUNCTION_INFO_V1(redis_fdw_hiredis_version);
+PG_FUNCTION_INFO_V1(redis_fdw_sql_version);
+PG_FUNCTION_INFO_V1(redis_fdw_release);
 
 /*
  * FDW callback routines
@@ -6316,13 +6325,106 @@ redisEndForeignModify(EState *estate,
 }
 
 /*
+ * redis_fdw_installed_version
+ *		Returns a palloc'd copy of the installed redis_fdw extension version,
+ *		as recorded in pg_extension.extversion.
+ *
+ * This is the single source for the SQL-version functions below, so they
+ * always agree with each other and with \dx, including on an install whose
+ * library is newer than its SQL objects.
+ */
+static char *
+redis_fdw_installed_version(void)
+{
+	Relation	rel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	char	   *result = NULL;
+
+	rel = table_open(ExtensionRelationId, AccessShareLock);
+
+	ScanKeyInit(&key,
+				Anum_pg_extension_extname,
+				BTEqualStrategyNumber, F_NAMEEQ,
+				CStringGetDatum("redis_fdw"));
+
+	scan = systable_beginscan(rel, ExtensionNameIndexId, true,
+							  NULL, 1, &key);
+
+	tuple = systable_getnext(scan);
+	if (HeapTupleIsValid(tuple))
+	{
+		Datum		datum;
+		bool		isnull;
+
+		datum = heap_getattr(tuple, Anum_pg_extension_extversion,
+							 RelationGetDescr(rel), &isnull);
+		if (!isnull)
+			result = text_to_cstring(DatumGetTextPP(datum));
+	}
+
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+
+	if (result == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("extension \"redis_fdw\" is not installed")));
+
+	return result;
+}
+
+/*
  * redis_fdw_version
- *		Gets source code version of this FDW
+ *		Returns the installed SQL extension version as major * 100 + minor
+ *		(2.1 is 201).
  */
 Datum
 redis_fdw_version(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_INT32(REDIS_FDW_CODE_VERSION);
+	char	   *v = redis_fdw_installed_version();
+	char	   *end;
+	long		major;
+	long		minor;
+
+	errno = 0;
+	major = strtol(v, &end, 10);
+	if (!isdigit((unsigned char) v[0]) || *end != '.' ||
+		!isdigit((unsigned char) end[1]) ||
+		errno != 0 || major < 0 || major > 9999)
+		goto bad;
+	minor = strtol(end + 1, &end, 10);
+	if (*end != '\0' || errno != 0 || minor < 0 || minor > 99)
+		goto bad;
+
+	PG_RETURN_INT32((int32) (major * 100 + minor));
+
+bad:
+	ereport(ERROR,
+			(errcode(ERRCODE_DATA_EXCEPTION),
+			 errmsg("unexpected redis_fdw extension version \"%s\"", v)));
+	PG_RETURN_NULL();			/* keep compiler quiet */
+}
+
+/*
+ * redis_fdw_sql_version
+ *		Returns the installed SQL extension version, as \dx shows it.
+ */
+Datum
+redis_fdw_sql_version(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_TEXT_P(cstring_to_text(redis_fdw_installed_version()));
+}
+
+/*
+ * redis_fdw_release
+ *		Returns the release (distribution) version of the loaded library.
+ */
+Datum
+redis_fdw_release(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_TEXT_P(cstring_to_text(REDIS_FDW_RELEASE));
 }
 
 /*

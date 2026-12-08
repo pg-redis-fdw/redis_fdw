@@ -1,0 +1,34 @@
+-- The version functions. redis_fdw_sql_version() and redis_fdw_version()
+-- report the installed SQL extension version, read from pg_extension (the
+-- latter as major * 100 + minor), so they follow ALTER EXTENSION ... UPDATE.
+-- redis_fdw_release() reports the release of the loaded library; its exact
+-- value is checked against META.json in CI, so only its shape is tested here.
+-- This module does not touch Redis, so it needs no prologue and no db 15
+-- guard.
+
+-- a fresh install
+select redis_fdw_sql_version();
+select redis_fdw_sql_version() = extversion as matches_catalog
+  from pg_extension where extname = 'redis_fdw';
+select redis_fdw_version();
+select redis_fdw_release() ~ '^[0-9]+\.[0-9]+\.[0-9]+$' as release_is_semver;
+-- the hiredis version depends on the installed library, so only its sign
+select redis_fdw_hiredis_version() > 0 as hiredis_version_positive;
+
+-- a 2.0 install, as left by an older release, then updated
+drop extension redis_fdw;
+create extension redis_fdw version '2.0';
+select redis_fdw_version();
+select count(*) from pg_proc
+ where proname in ('redis_fdw_sql_version', 'redis_fdw_release');
+alter extension redis_fdw update;
+select redis_fdw_sql_version(), redis_fdw_version();
+
+-- in a non-default schema, then put back as the next module expects
+drop extension redis_fdw;
+create schema fdwver;
+create extension redis_fdw schema fdwver;
+select fdwver.redis_fdw_sql_version(), fdwver.redis_fdw_version();
+drop extension redis_fdw;
+drop schema fdwver;
+create extension redis_fdw;

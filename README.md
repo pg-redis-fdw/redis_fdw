@@ -340,7 +340,7 @@ CREATE FOREIGN TABLE mygeo_ewkt (value text, point text)
 INSERT INTO mygeo_ewkt (value, point) VALUES
 	('Palermo', 'SRID=4326;POINT(13.361389 38.115556)'),
 	('Catania', 'SRID=4326;POINT(15.087269 37.502669)'),
-	('Ravenna', 'SRID=4326;POINT(12.201666 44.416111)'); 
+	('Ravenna', 'SRID=4326;POINT(12.201666 44.416111)');
 
 SELECT value, point::geometry FROM mygeo_ewkt;
 

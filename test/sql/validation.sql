@@ -245,5 +245,24 @@ create foreign table db15_batch_max(key text, value text)
 
 drop foreign table db15_batch_max;
 
+-- dedup is a Boolean, accepted on a server or a foreign table, and a bad
+-- value is refused when it is set rather than when the table is scanned
+
+create foreign table db15_dedup_v(key text, value text)
+       server localredis options (database '15', dedup 'true');
+
+alter foreign table db15_dedup_v options (set dedup 'off');
+
+alter foreign table db15_dedup_v options (set dedup 'maybe');
+
+create foreign table db15_dedup_bad(key text, value text)
+       server localredis options (database '15', dedup '');
+
+alter server localredis options (add dedup 'yes');
+
+alter server localredis options (drop dedup);
+
+drop foreign table db15_dedup_v;
+
 \i test/common/epilogue.sql
 

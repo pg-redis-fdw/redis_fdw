@@ -261,6 +261,19 @@ create foreign table db15_batch_max(key text, value text)
        server localredis
        options (database '15', tablekeyprefix 'batch_max_', batch_size '10000');
 drop foreign table db15_batch_max;
+-- dedup is a Boolean, accepted on a server or a foreign table, and a bad
+-- value is refused when it is set rather than when the table is scanned
+create foreign table db15_dedup_v(key text, value text)
+       server localredis options (database '15', dedup 'true');
+alter foreign table db15_dedup_v options (set dedup 'off');
+alter foreign table db15_dedup_v options (set dedup 'maybe');
+ERROR:  "dedup" must be a Boolean value: maybe
+create foreign table db15_dedup_bad(key text, value text)
+       server localredis options (database '15', dedup '');
+ERROR:  "dedup" must be a Boolean value: 
+alter server localredis options (add dedup 'yes');
+alter server localredis options (drop dedup);
+drop foreign table db15_dedup_v;
 \i test/common/epilogue.sql
 -- Shared epilogue for every redis_fdw test module: assert that the module left
 -- db 15 empty, so the next module starts from nothing and any module can run on

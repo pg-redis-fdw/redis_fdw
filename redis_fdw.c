@@ -164,6 +164,10 @@ static struct RedisFdwOption valid_options[] =
 	{"batch_size", ForeignServerRelationId},
 	{"batch_size", ForeignTableRelationId},
 
+	/* return each listed key at most once; a table's overrides its server's */
+	{"dedup", ForeignServerRelationId},
+	{"dedup", ForeignTableRelationId},
+
 	/* Sentinel */
 	{NULL, InvalidOid}
 };
@@ -205,6 +209,7 @@ typedef struct redisTableOptions
 								 * (text, double precision, double
 								 * precision) lat/long */
 	int			batch_size;		/* rows per batched INSERT, 1 = no batching */
+	int			dedup;			/* dedup option: -1 unset, 0 off, 1 on */
 } redisTableOptions;
 
 typedef struct
@@ -266,6 +271,7 @@ typedef struct RedisFdwExecutionState
 	Oid			scores_elem_type;	/* element type of the scores column */
 	bool		with_scores;	/* non-singleton zset table has a 3rd
 								 * (scores array) column */
+	bool		dedup;			/* drop keys a SCAN/SSCAN lists again */
 } RedisFdwExecutionState;
 
 typedef struct RedisFdwModifyState
@@ -1620,6 +1626,17 @@ redis_fdw_validator(PG_FUNCTION_ARGS)
 								REDIS_MAX_BATCH_SIZE, val)));
 		}
 
+		if (strcmp(def->defname, "dedup") == 0)
+		{
+			char	   *val = defGetString(def);
+			bool		b;
+
+			if (!parse_bool(val, &b))
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("\"dedup\" must be a Boolean value: %s", val)));
+		}
+
 		if (strcmp(def->defname, "address") == 0)
 		{
 			if (svr_address)
@@ -1836,6 +1853,7 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 	table_options->table_type = PG_REDIS_SCALAR_TABLE;
 	table_options->geo_ewkt = false;
 	table_options->batch_size = 0;
+	table_options->dedup = -1;
 
 	/*
 	 * Extract options from FDW objects. We only need to worry about server
@@ -1883,6 +1901,14 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 		if (strcmp(def->defname, "batch_size") == 0 &&
 			table_options->batch_size == 0)
 			table_options->batch_size = atoi(defGetString(def));
+
+		if (strcmp(def->defname, "dedup") == 0 && table_options->dedup == -1)
+		{
+			bool		b = false;
+
+			(void) parse_bool(defGetString(def), &b);
+			table_options->dedup = b ? 1 : 0;
+		}
 
 		if (strcmp(def->defname, "tabletype") == 0)
 		{
@@ -2468,6 +2494,7 @@ redisBeginForeignScan(ForeignScanState *node, int eflags)
 	festate->singleton_key = table_options.singleton_key;
 	festate->table_type = table_options.table_type;
 	festate->geo_ewkt = table_options.geo_ewkt;
+	festate->dedup = (table_options.dedup == 1);
 	festate->cursor_id = NULL;
 	festate->cursor_search_string = NULL;
 	festate->prefetch = NULL;

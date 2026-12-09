@@ -759,7 +759,10 @@ Limitations
 
   This happens while the server's hash table is resized during a scan. Each
   repeat becomes another row, so `count(*)` can over-count and
-  `CREATE TABLE ... AS` can store a key twice. Set the `dedup` option on the
+  `CREATE TABLE ... AS` can store a key twice. Worse, an `UPDATE` reaches the
+  repeated key a second time, after its first change has been written, so an
+  update that isn't idempotent, such as `SET value = value || 'x'`, is applied
+  twice. Set the `dedup` option on the
   table or the server to return each key at most once. Without it, use
   `count(distinct key)` to count, and `distinct on (key)` rather than plain
   `distinct` to drop repeats, since each occurrence's value is fetched

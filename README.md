@@ -211,6 +211,12 @@ mapping, either of which drops every cached connection at end of transaction.
   as in the [example below](#grant-usage-on-foreign-server-to-normal-user-in-postgresql).
   Holding `USAGE` on a server lets a role create foreign tables on it, but not
   change its address or port.
+- **Connections to Redis are not encrypted.** `redis_fdw` does not use TLS,
+  so the password in a user mapping, and every key and value read or written,
+  cross the network in cleartext. Keep Redis on the database host or a trusted
+  network, or carry the connection through a tunnel such as `stunnel` or an SSH
+  port forward, and point the server's `address` and `port` at the tunnel's
+  local end.
 
 ## CREATE FOREIGN TABLE options
 

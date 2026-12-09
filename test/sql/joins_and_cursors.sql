@@ -344,5 +344,88 @@ drop foreign table db15_pd;
 
 \! redis-cli -n 15 eval "local n=0 for _,k in ipairs(redis.call('keys','pd_*')) do redis.call('del',k) n=n+1 end return n" 0
 
+-- dedup (#80). SCAN and SSCAN promise only that a key is listed at least
+-- once: while the server's hash table resizes mid-scan, a key can come back
+-- twice, and without dedup each occurrence is a row. That race can't be
+-- produced on demand, so the hidden redis_fdw.test_repeat_scan setting makes
+-- a key-listing scan go round the whole keyspace a second time when it first
+-- reaches cursor 0, listing every key twice.
+--
+-- With dedup on, every batch of the second pass is emptied. Whether an
+-- emptied batch wrongly ends the scan can't be seen here, since all that
+-- would be lost is more duplicates; the fetch loop reads on past any empty
+-- batch while the cursor is open, which is what protects against that.
+set redis_fdw.test_repeat_scan = on;
+
+\! redis-cli -n 15 eval "for i=1,5 do redis.call('set','dd_'..i,'v'..i) end redis.call('sadd','ddset','dd_1','dd_2','dd_3') return 0" 0
+
+create foreign table db15_dd(key text, value text)
+       server localredis options (database '15', tablekeyprefix 'dd_');
+
+create foreign table db15_dd_ks(key text, value text)
+       server localredis options (database '15', tablekeyset 'ddset');
+
+create foreign table db15_dd_all(key text, value text)
+       server localredis options (database '15');
+
+-- the setting really repeats: without dedup every key comes back twice (10, 5)
+select count(*), count(distinct key) from db15_dd;
+
+-- each key-listing path with dedup on: SCAN MATCH (5, 5), SSCAN (3), and a
+-- whole-database SCAN, which also sees ddset, so compare rather than count
+alter foreign table db15_dd options (add dedup 'true');
+
+select count(*), count(distinct key) from db15_dd;
+
+alter foreign table db15_dd_ks options (add dedup 'true');
+
+select count(*) from db15_dd_ks;
+
+alter foreign table db15_dd_all options (add dedup 'true');
+
+select count(*) = count(distinct key) as no_repeats from db15_dd_all;
+
+-- a rescan starts with nothing seen. The correlated subquery rescans the
+-- foreign scan for each g; a seen-set carried over would return 0 after the
+-- first row (5, 5, 5)
+select g, (select count(*) from db15_dd where g > 0) as n
+       from generate_series(1, 3) g;
+
+-- the server's setting applies to a table that has none (5), and a table's
+-- 'false' overrides the server's 'true' (10)
+alter foreign table db15_dd options (drop dedup);
+
+alter server localredis options (add dedup 'true');
+
+select count(*) from db15_dd;
+
+alter foreign table db15_dd options (add dedup 'false');
+
+select count(*) from db15_dd;
+
+alter server localredis options (drop dedup);
+
+alter foreign table db15_dd options (set dedup 'true');
+
+-- keys are compared as bytes: these two differ only after a NUL byte, and a
+-- C-string comparison would treat them as one key and drop a row (2). A
+-- non-singleton table can't insert through a bytea key, so they are seeded
+-- directly; Lua turns \0 into a NUL byte
+create foreign table db15_dd_bin(key bytea, value text)
+       server localredis options (database '15', tablekeyprefix 'ddb_', dedup 'true');
+
+\! redis-cli -n 15 eval "redis.call('set','ddb_a\0b','one') redis.call('set','ddb_a\0c','two') return 0" 0
+
+select count(*) from db15_dd_bin;
+
+-- a pushed-down key is a single lookup, so dedup has nothing to do (v1)
+select value from db15_dd where key = 'dd_1';
+
+reset redis_fdw.test_repeat_scan;
+
+drop foreign table db15_dd, db15_dd_ks, db15_dd_all, db15_dd_bin;
+
+\! redis-cli -n 15 eval "local n=0 for _,k in ipairs(redis.call('keys','dd*')) do redis.call('del',k) n=n+1 end return n" 0
+
 \i test/common/epilogue.sql
 

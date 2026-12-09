@@ -148,6 +148,12 @@ Usage
   See [Batched inserts](#batched-inserts) — in particular for what happens
   when a batch meets a key that already exists.
 
+- **dedup** as *boolean*, optional, default `false`
+
+  Return each key at most once when a table's keys are listed. Supplies the
+  default for every foreign table on this server that does not set its own.
+  See the `dedup` table option below.
+
 ## CREATE USER MAPPING options
 
 `redis_fdw` accepts the following options via the `CREATE USER MAPPING`
@@ -243,6 +249,20 @@ don't use a single object.
   server's `batch_size` if both are set, as in `postgres_fdw`. See
   [Batched inserts](#batched-inserts) — in particular for what happens when a
   batch meets a key that already exists.
+
+- **dedup** as *boolean*, optional, default `false`
+
+  Return each key at most once when the table's keys are listed. Without it,
+  a key the server lists twice (see [Limitations](#limitations)) becomes two
+  rows. With it, every key the scan has listed is remembered, and a key listed
+  again is dropped before its value is fetched. Overrides the server's `dedup`
+  if both are set, including a table's `false` over a server's `true`.
+
+  It applies to tables without `singleton_key`, whether their keys come from
+  the whole database, `tablekeyprefix` or `tablekeyset`. A singleton-key table
+  and a lookup of one key (`WHERE key = ...`) can't list a key twice, so there
+  it is accepted and has no effect. The cost is memory for the length of the
+  scan: roughly the total size of the keys listed, plus some overhead per key.
 
 You can only have one of `tablekeyset` and `tablekeyprefix`, and if you use
 `singleton_key` you can't have either.
@@ -737,8 +757,16 @@ Limitations
     using the returned elements in order to perform operations that are safe
     when re-applied multiple times*.
 
-  The FDW makes no attempt to detect this situation. Users should be aware of
-  the possibility.
+  This happens while the server's hash table is resized during a scan. Each
+  repeat becomes another row, so `count(*)` can over-count and
+  `CREATE TABLE ... AS` can store a key twice. Worse, an `UPDATE` reaches the
+  repeated key a second time, after its first change has been written, so an
+  update that isn't idempotent, such as `SET value = value || 'x'`, is applied
+  twice. Set the `dedup` option on the
+  table or the server to return each key at most once. Without it, use
+  `count(distinct key)` to count, and `distinct on (key)` rather than plain
+  `distinct` to drop repeats, since each occurrence's value is fetched
+  separately and may differ.
 
 - There was no such thing as a cursor in Redis 2.8- in the SQL sense. The
   REL9_x_STABLE_pre2.8 branches are historical code for Redis releases prior

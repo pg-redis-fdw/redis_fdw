@@ -74,6 +74,7 @@
 #include "parser/parsetree.h"
 #include "storage/fd.h"
 #include "common/cryptohash.h"
+#include "common/hashfn.h"
 #include "common/sha2.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -164,6 +165,10 @@ static struct RedisFdwOption valid_options[] =
 	{"batch_size", ForeignServerRelationId},
 	{"batch_size", ForeignTableRelationId},
 
+	/* return each listed key at most once; a table's overrides its server's */
+	{"dedup", ForeignServerRelationId},
+	{"dedup", ForeignTableRelationId},
+
 	/* Sentinel */
 	{NULL, InvalidOid}
 };
@@ -205,6 +210,7 @@ typedef struct redisTableOptions
 								 * (text, double precision, double
 								 * precision) lat/long */
 	int			batch_size;		/* rows per batched INSERT, 1 = no batching */
+	int			dedup;			/* dedup option: -1 unset, 0 off, 1 on */
 } redisTableOptions;
 
 typedef struct
@@ -266,7 +272,23 @@ typedef struct RedisFdwExecutionState
 	Oid			scores_elem_type;	/* element type of the scores column */
 	bool		with_scores;	/* non-singleton zset table has a 3rd
 								 * (scores array) column */
+	bool		dedup;			/* drop keys a SCAN/SSCAN lists again */
+	bool		repeated;		/* test_repeat_scan has gone round again */
+	MemoryContext dedup_cxt;	/* holds seen_keys; NULL unless dedup */
+	HTAB	   *seen_keys;		/* RedisSeenKey of every key listed so far */
 } RedisFdwExecutionState;
+
+/*
+ * A key a dedup scan has already listed, compared by its bytes: a Redis key
+ * may contain NUL, so two keys equal as C strings can differ. The bytes are
+ * copied into the scan's dedup_cxt, since the reply they came from is freed
+ * when the next batch arrives.
+ */
+typedef struct RedisSeenKey
+{
+	const char *data;
+	size_t		len;
+} RedisSeenKey;
 
 typedef struct RedisFdwModifyState
 {
@@ -460,6 +482,14 @@ static int	RedisUnprovenCount = 0;
 static bool redis_skip_connection_check = false;
 
 /*
+ * redis_fdw.test_repeat_scan, for the regression tests only: when a
+ * key-listing scan first reaches cursor 0, go round the keyspace once more,
+ * so every key is listed twice. SCAN and SSCAN repeat keys for real only
+ * while the server's hash table resizes mid-scan, which a test can't arrange.
+ */
+static bool redis_test_repeat_scan = false;
+
+/*
  * SQL functions
  */
 extern Datum redis_fdw_handler(PG_FUNCTION_ARGS);
@@ -501,6 +531,10 @@ static inline TupleTableSlot *redisIterateForeignScanSingleton(ForeignScanState 
 static void redisReScanForeignScan(ForeignScanState *node);
 static void redisEndForeignScan(ForeignScanState *node);
 static void redis_start_scan(RedisFdwExecutionState *festate);
+static char *redis_next_cursor(RedisFdwExecutionState *festate,
+							   redisReply *cursor);
+static void redis_reset_seen_keys(RedisFdwExecutionState *festate);
+static void redis_dedup_batch(RedisFdwExecutionState *festate);
 static bool redis_key_restricted(RelOptInfo *baserel, Oid foreigntableid);
 static bool redis_pushdown_collation_ok(Oid collid);
 static int	redis_append_value_command(RedisFdwExecutionState *festate,
@@ -880,6 +914,15 @@ _PG_init(void)
 							 "Accept cached connections without checking them. For testing only.",
 							 NULL,
 							 &redis_skip_connection_check,
+							 false,
+							 PGC_SUSET,
+							 GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("redis_fdw.test_repeat_scan",
+							 "List every key twice in a key-listing scan. For testing only.",
+							 NULL,
+							 &redis_test_repeat_scan,
 							 false,
 							 PGC_SUSET,
 							 GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
@@ -1620,6 +1663,17 @@ redis_fdw_validator(PG_FUNCTION_ARGS)
 								REDIS_MAX_BATCH_SIZE, val)));
 		}
 
+		if (strcmp(def->defname, "dedup") == 0)
+		{
+			char	   *val = defGetString(def);
+			bool		b;
+
+			if (!parse_bool(val, &b))
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("\"dedup\" must be a Boolean value: %s", val)));
+		}
+
 		if (strcmp(def->defname, "address") == 0)
 		{
 			if (svr_address)
@@ -1836,6 +1890,7 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 	table_options->table_type = PG_REDIS_SCALAR_TABLE;
 	table_options->geo_ewkt = false;
 	table_options->batch_size = 0;
+	table_options->dedup = -1;
 
 	/*
 	 * Extract options from FDW objects. We only need to worry about server
@@ -1883,6 +1938,14 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 		if (strcmp(def->defname, "batch_size") == 0 &&
 			table_options->batch_size == 0)
 			table_options->batch_size = atoi(defGetString(def));
+
+		if (strcmp(def->defname, "dedup") == 0 && table_options->dedup == -1)
+		{
+			bool		b = false;
+
+			(void) parse_bool(defGetString(def), &b);
+			table_options->dedup = b ? 1 : 0;
+		}
 
 		if (strcmp(def->defname, "tabletype") == 0)
 		{
@@ -2468,6 +2531,10 @@ redisBeginForeignScan(ForeignScanState *node, int eflags)
 	festate->singleton_key = table_options.singleton_key;
 	festate->table_type = table_options.table_type;
 	festate->geo_ewkt = table_options.geo_ewkt;
+	festate->dedup = (table_options.dedup == 1);
+	festate->repeated = false;
+	festate->dedup_cxt = NULL;
+	festate->seen_keys = NULL;
 	festate->cursor_id = NULL;
 	festate->cursor_search_string = NULL;
 	festate->prefetch = NULL;
@@ -2932,6 +2999,7 @@ redis_start_scan(RedisFdwExecutionState *festate)
 
 	festate->row = 0;
 	festate->prefetch_window = PREFETCH_WINDOW_MIN;
+	redis_reset_seen_keys(festate);
 
 	if (festate->singleton_key)
 	{
@@ -3143,12 +3211,7 @@ redis_start_scan(RedisFdwExecutionState *festate)
 		cursor = reply->element[0];
 
 		if (cursor->type == REDIS_REPLY_STRING)
-		{
-			if (cursor->len == 1 && cursor->str[0] == '0')
-				festate->cursor_id = NULL;
-			else
-				festate->cursor_id = pstrdup(cursor->str);
-		}
+			festate->cursor_id = redis_next_cursor(festate, cursor);
 		else
 		{
 			int			replytype = cursor->type;
@@ -3163,9 +3226,143 @@ redis_start_scan(RedisFdwExecutionState *festate)
 		/* for cursors, this is the list of elements */
 		festate->owned_reply = reply;
 		festate->reply = reply->element[1];
+		redis_dedup_batch(festate);
 	}
 
 	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * redis_next_cursor
+ *		The cursor to send for the next batch, palloc'd in the scan's
+ *		context, or NULL when the server's cursor 0 says the scan is over.
+ *		With redis_fdw.test_repeat_scan set, the first cursor 0 starts the
+ *		scan over from "0" instead.
+ */
+static char *
+redis_next_cursor(RedisFdwExecutionState *festate, redisReply *cursor)
+{
+	if (cursor->len == 1 && cursor->str[0] == '0')
+	{
+		if (!redis_test_repeat_scan || festate->repeated)
+			return NULL;
+		festate->repeated = true;
+	}
+
+	return MemoryContextStrdup(festate->mctxt, cursor->str);
+}
+
+/*
+ * Hash and compare functions for seen_keys, over a RedisSeenKey's bytes
+ */
+static uint32
+redis_seen_key_hash(const void *key, Size keysize)
+{
+	const RedisSeenKey *k = (const RedisSeenKey *) key;
+
+	return hash_bytes((const unsigned char *) k->data, (int) k->len);
+}
+
+static int
+redis_seen_key_compare(const void *key1, const void *key2, Size keysize)
+{
+	const RedisSeenKey *k1 = (const RedisSeenKey *) key1;
+	const RedisSeenKey *k2 = (const RedisSeenKey *) key2;
+
+	if (k1->len != k2->len)
+		return 1;
+	return memcmp(k1->data, k2->data, k1->len);
+}
+
+/*
+ * redis_reset_seen_keys
+ *		Start a scan with nothing seen: called each time the scan starts, a
+ *		rescan included. Also lets redis_fdw.test_repeat_scan repeat again.
+ *		Without dedup there is no set and nothing is allocated.
+ */
+static void
+redis_reset_seen_keys(RedisFdwExecutionState *festate)
+{
+	HASHCTL		ctl;
+
+	festate->repeated = false;
+
+	if (!festate->dedup)
+		return;
+
+	if (festate->dedup_cxt)
+		MemoryContextDelete(festate->dedup_cxt);
+
+	festate->dedup_cxt = AllocSetContextCreate(festate->mctxt,
+											   "redis_fdw dedup keys",
+											   ALLOCSET_DEFAULT_SIZES);
+
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(RedisSeenKey);
+	ctl.entrysize = sizeof(RedisSeenKey);
+	ctl.hash = redis_seen_key_hash;
+	ctl.match = redis_seen_key_compare;
+	ctl.hcxt = festate->dedup_cxt;
+	festate->seen_keys = hash_create("redis_fdw dedup keys", 1024, &ctl,
+									 HASH_ELEM | HASH_FUNCTION |
+									 HASH_COMPARE | HASH_CONTEXT);
+}
+
+/*
+ * redis_dedup_batch
+ *		With dedup on, drop from the batch just installed in festate->reply
+ *		every key this scan has listed before, so that no value is fetched
+ *		for it. The first occurrence wins. A dropped element is freed here
+ *		and the survivors are moved up, so the batch's element count only
+ *		covers live elements and freeing the reply later frees each once.
+ *
+ *		A batch can be emptied entirely. The caller's fetch loop already
+ *		treats an empty batch with the cursor still open as "fetch the next
+ *		one", as it must for a server that returns one.
+ */
+static void
+redis_dedup_batch(RedisFdwExecutionState *festate)
+{
+	redisReply *batch = festate->reply;
+	size_t		kept = 0;
+	size_t		i;
+
+	if (!festate->dedup || batch == NULL || batch->type != REDIS_REPLY_ARRAY)
+		return;
+
+	for (i = 0; i < batch->elements; i++)
+	{
+		redisReply *elem = batch->element[i];
+
+		if (elem->type == REDIS_REPLY_STRING)
+		{
+			RedisSeenKey probe;
+			RedisSeenKey *entry;
+			bool		found;
+
+			probe.data = elem->str;
+			probe.len = elem->len;
+			entry = (RedisSeenKey *) hash_search(festate->seen_keys, &probe,
+												 HASH_ENTER, &found);
+			if (found)
+			{
+				freeReplyObject(elem);
+				batch->element[i] = NULL;
+				continue;
+			}
+			entry->data = MemoryContextAlloc(festate->dedup_cxt,
+											 Max(elem->len, 1));
+			memcpy((char *) entry->data, elem->str, elem->len);
+			entry->len = elem->len;
+		}
+
+		batch->element[kept] = elem;
+		if (kept != i)
+			batch->element[i] = NULL;
+		kept++;
+	}
+
+	batch->elements = kept;
 }
 
 /*
@@ -3303,15 +3500,10 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 
 			if (cursor->type == REDIS_REPLY_STRING)
 			{
+				char	   *next = redis_next_cursor(festate, cursor);
 
-				MemoryContext oldcontext;
-				oldcontext = MemoryContextSwitchTo(festate->mctxt);
 				pfree(festate->cursor_id);
-				if (cursor->len == 1 && cursor->str[0] == '0')
-					festate->cursor_id = NULL;
-				else
-					festate->cursor_id = pstrdup(cursor->str);
-				MemoryContextSwitchTo(oldcontext);
+				festate->cursor_id = next;
 			}
 			else
 			{
@@ -3327,6 +3519,7 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 			festate->reply = creply->element[1];
 			festate->row = 0;
 			redis_free_prefetch(festate);
+			redis_dedup_batch(festate);
 		}
 
 		/*

@@ -1585,6 +1585,29 @@ redis_exec_argv(redisContext *context, int argc, const char **argv,
 }
 
 /*
+ * redis_int_option
+ *		Parse an integer option's value, raising an ERROR naming the option
+ *		unless it is a whole decimal integer from min to max.
+ */
+static int
+redis_int_option(const char *name, const char *val, long min, long max)
+{
+	char	   *end;
+	long		n;
+
+	errno = 0;
+	n = strtol(val, &end, 10);
+
+	if (*val == '\0' || *end != '\0' || errno == ERANGE || n < min || n > max)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("\"%s\" must be an integer from %ld to %ld: %s",
+						name, min, max, val)));
+
+	return (int) n;
+}
+
+/*
  * redis_fdw_validator
  *		Validate the generic options given to a FOREIGN DATA WRAPPER, SERVER,
  *		USER MAPPING or FOREIGN TABLE that uses file_fdw.
@@ -1693,7 +1716,7 @@ redis_fdw_validator(PG_FUNCTION_ARGS)
 								defGetString(def))
 						 ));
 
-			svr_port = atoi(defGetString(def));
+			svr_port = redis_int_option("port", defGetString(def), 1, 65535);
 		}
 		if (strcmp(def->defname, "password") == 0)
 		{
@@ -1722,9 +1745,10 @@ redis_fdw_validator(PG_FUNCTION_ARGS)
 								"(%s)", defGetString(def))
 						 ));
 
-			svr_database = atoi(defGetString(def));
+			svr_database = redis_int_option("database", defGetString(def),
+											0, INT_MAX);
 		}
-		else if (strcmp(def->defname, "singleton_key ") == 0)
+		else if (strcmp(def->defname, "singleton_key") == 0)
 		{
 			if (tablekeyset)
 				ereport(ERROR,

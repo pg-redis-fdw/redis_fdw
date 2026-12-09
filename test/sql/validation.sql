@@ -264,5 +264,65 @@ alter server localredis options (drop dedup);
 
 drop foreign table db15_dedup_v;
 
+-- port and database are integers in range, checked when the option is set.
+-- They used to go through atoi(), so 'abc' quietly meant port 0 and a
+-- negative database failed only when Redis rejected the SELECT.
+
+create server bad_port foreign data wrapper redis_fdw options (port 'abc');
+
+create server bad_port foreign data wrapper redis_fdw options (port '6379x');
+
+create server bad_port foreign data wrapper redis_fdw options (port '');
+
+create server bad_port foreign data wrapper redis_fdw options (port '0');
+
+create server bad_port foreign data wrapper redis_fdw options (port '65536');
+
+-- both ends of the range are accepted
+create server good_port foreign data wrapper redis_fdw options (port '1');
+
+alter server good_port options (set port '65535');
+
+drop server good_port;
+
+create foreign table db15_bad_db(key text, value text)
+       server localredis options (database '-1');
+
+create foreign table db15_bad_db(key text, value text)
+       server localredis options (database 'fifteen');
+
+create foreign table db15_bad_db(key text, value text)
+       server localredis options (database '');
+
+create foreign table db15_bad_db(key text, value text)
+       server localredis options (database '2147483648');
+
+-- database 0 is a real database, not "unset"
+create foreign table db15_good_db(key text, value text)
+       server localredis options (database '0');
+
+drop foreign table db15_good_db;
+
+-- singleton_key can't be combined with tablekeyprefix or tablekeyset, in
+-- either order. The check compared against "singleton_key " (with a trailing
+-- space), so it never ran and both combinations were accepted, the singleton
+-- key silently winning at scan time.
+
+create foreign table db15_sk_conflict(key text, value text)
+       server localredis
+       options (database '15', singleton_key 'a', tablekeyprefix 'b');
+
+create foreign table db15_sk_conflict(key text, value text)
+       server localredis
+       options (database '15', tablekeyprefix 'b', singleton_key 'a');
+
+create foreign table db15_sk_conflict(key text, value text)
+       server localredis
+       options (database '15', singleton_key 'a', tablekeyset 'b');
+
+create foreign table db15_sk_conflict(key text, value text)
+       server localredis
+       options (database '15', tablekeyset 'b', singleton_key 'a');
+
 \i test/common/epilogue.sql
 

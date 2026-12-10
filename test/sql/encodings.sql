@@ -121,7 +121,7 @@ drop database regress_redis_enc_latin1;
 \! redis-cli < test/redis_utf8_del > /dev/null
 
 -- ================
--- EUC_JIS_2004 and EUC_TW refuse conversion: PostgreSQL converts some UTF-8
+-- EUC_JIS_2004, EUC_TW and MULE_INTERNAL refuse conversion: PostgreSQL converts some UTF-8
 -- characters (C1 controls; CNS planes 3-7) into sequences these encodings
 -- themselves reject, which would put invalid text in the database. With
 -- convert_utf8 off, the bytes pass through as before.
@@ -155,6 +155,21 @@ alter foreign table enc_t options (add convert_utf8 'false');
 select * from enc_t where key = 'enc_ascii';
 \connect :"regress_db"
 drop database regress_redis_enc_euc_jis_2004;
+-- MULE_INTERNAL has no UTF-8 conversion at all
+drop database if exists regress_redis_enc_mule;
+create database regress_redis_enc_mule encoding 'MULE_INTERNAL' locale 'C' template template0;
+\connect regress_redis_enc_mule
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table enc_t(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_');
+select * from enc_t where key = 'enc_ascii';
+alter foreign table enc_t options (add convert_utf8 'false');
+select * from enc_t where key = 'enc_ascii';
+\connect :"regress_db"
+drop database regress_redis_enc_mule;
 \! redis-cli -n 15 del enc_ascii > /dev/null
 
 \i test/common/epilogue.sql

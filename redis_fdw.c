@@ -170,6 +170,10 @@ static struct RedisFdwOption valid_options[] =
 	{"dedup", ForeignServerRelationId},
 	{"dedup", ForeignTableRelationId},
 
+	/* convert text between UTF-8 and the database encoding; table wins */
+	{"convert_utf8", ForeignServerRelationId},
+	{"convert_utf8", ForeignTableRelationId},
+
 	/* Sentinel */
 	{NULL, InvalidOid}
 };
@@ -212,6 +216,7 @@ typedef struct redisTableOptions
 								 * precision) lat/long */
 	int			batch_size;		/* rows per batched INSERT, 1 = no batching */
 	int			dedup;			/* dedup option: -1 unset, 0 off, 1 on */
+	int			convert_utf8;	/* -1 unset (then 1), 0 off, 1 on */
 } redisTableOptions;
 
 typedef struct
@@ -280,6 +285,7 @@ typedef struct RedisFdwExecutionState
 	bool		with_scores;	/* non-singleton zset table has a 3rd
 								 * (scores array) column */
 	bool		dedup;			/* drop keys a SCAN/SSCAN lists again */
+	bool		convert_utf8;	/* Redis text is UTF-8: convert it */
 	bool		repeated;		/* test_repeat_scan has gone round again */
 	MemoryContext dedup_cxt;	/* holds seen_keys; NULL unless dedup */
 	HTAB	   *seen_keys;		/* RedisSeenKey of every key listed so far */
@@ -325,6 +331,7 @@ typedef struct RedisFdwModifyState
 	FmgrInfo   *p_flinfo;
 	redis_val_type *val_types;	/* column value type categories */
 	int			batch_size;		/* batch_size option, 1 if unset */
+	bool		convert_utf8;	/* Redis text is UTF-8: convert it */
 } RedisFdwModifyState;
 
 /* initial cursor */
@@ -617,9 +624,10 @@ static char *redis_escape_glob(const char *str);
 #define RTYPE(t)	(1 << (t))
 #define RTYPE_ANY	0
 
-static char *redis_array_to_text(redisReply *reply, int offset, int stride);
+static char *redis_array_to_text(redisReply *reply, int offset, int stride,
+								 bool convert);
 static Datum process_redis_array(redisReply *reply, Oid elem_type,
-								 int offset, int stride);
+								 int offset, int stride, bool convert);
 static void check_reply(redisReply *reply, redisContext *context,
 						int allowed, int error_code, char *message, char *arg);
 static redisReply *redis_command_impl(redisContext *context,
@@ -639,7 +647,7 @@ static redisReply *redis_command2_impl(redisContext *context,
 #define redis_command2(ctx, cmd, arg1, arg1_len, arg2, arg2_len) \
 	redis_command2_impl(ctx, cmd, sizeof(cmd) - 1, arg1, arg1_len, arg2, arg2_len)
 static inline redis_val_type classify_type(Oid typid);
-static inline void redis_verify_text(const char *str);
+static char *redis_text_in(const char *s, int len, bool convert);
 static inline bool redis_zset_has_scores_column(redis_table_type table_type,
 									const char *singleton_key, int natts);
 static void get_datum_as_string(Datum datum, redis_val_type valtype,
@@ -1707,6 +1715,18 @@ redis_fdw_validator(PG_FUNCTION_ARGS)
 						 errmsg("\"dedup\" must be a Boolean value: %s", val)));
 		}
 
+		if (strcmp(def->defname, "convert_utf8") == 0)
+		{
+			char	   *val = defGetString(def);
+			bool		b;
+
+			if (!parse_bool(val, &b))
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("\"convert_utf8\" must be a Boolean value: %s",
+								val)));
+		}
+
 		if (strcmp(def->defname, "address") == 0)
 		{
 			if (svr_address)
@@ -1925,6 +1945,7 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 	table_options->geo_ewkt = false;
 	table_options->batch_size = 0;
 	table_options->dedup = -1;
+	table_options->convert_utf8 = -1;
 
 	/*
 	 * Extract options from FDW objects. We only need to worry about server
@@ -1981,6 +2002,15 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 			table_options->dedup = b ? 1 : 0;
 		}
 
+		if (strcmp(def->defname, "convert_utf8") == 0 &&
+			table_options->convert_utf8 == -1)
+		{
+			bool		b = true;
+
+			(void) parse_bool(defGetString(def), &b);
+			table_options->convert_utf8 = b ? 1 : 0;
+		}
+
 		if (strcmp(def->defname, "tabletype") == 0)
 		{
 			char	   *typeval = defGetString(def);
@@ -2012,6 +2042,9 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 
 	if (!table_options->database)
 		table_options->database = 0;
+
+	if (table_options->convert_utf8 == -1)
+		table_options->convert_utf8 = 1;
 
 	/*
 	 * Validate the declared column count against what this table type's
@@ -2567,6 +2600,7 @@ redisBeginForeignScan(ForeignScanState *node, int eflags)
 	festate->table_type = table_options.table_type;
 	festate->geo_ewkt = table_options.geo_ewkt;
 	festate->dedup = (table_options.dedup == 1);
+	festate->convert_utf8 = table_options.convert_utf8;
 	festate->repeated = false;
 	festate->dedup_cxt = NULL;
 	festate->seen_keys = NULL;
@@ -3732,18 +3766,22 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 							if (has_array)
 								array_datum = process_redis_array(reply,
 																  festate->array_elem_type,
-																  0, stride);
+																  0, stride,
+																  festate->convert_utf8);
 							else
-								data = redis_array_to_text(reply, 0, stride);
+								data = redis_array_to_text(reply, 0, stride,
+														   festate->convert_utf8);
 
 							if (festate->with_scores)
 							{
 								if (festate->scores_elem_type != InvalidOid)
 									scores_datum = process_redis_array(reply,
 																	   festate->scores_elem_type,
-																	   1, 2);
+																	   1, 2,
+																	   festate->convert_utf8);
 								else
-									scores = redis_array_to_text(reply, 1, 2);
+									scores = redis_array_to_text(reply, 1, 2,
+																 festate->convert_utf8);
 							}
 						}
 						found = true;
@@ -3771,20 +3809,21 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 	if (found)
 	{
 		/*
-		 * Check the encoding of every string bound for a text-like column.
-		 * An array value column has been checked element by element, and so
-		 * have the elements of a scores column built as an array literal -
-		 * and Redis formats a zset score itself, so it has no byte an
-		 * encoding could reject - but the literal is what reaches the
-		 * column, so check what is stored rather than resting on either.
+		 * Convert (or, with convert_utf8 off, check the encoding of) every
+		 * string bound for a text-like column. An array value column has
+		 * been converted element by element in process_redis_array. An
+		 * array literal built for a text column by redis_array_to_text is
+		 * converted here, once, as a whole: quoting it added only '"' and
+		 * '\\' bytes, which never occur inside a multibyte UTF-8 character.
 		 */
 		if (festate->val_types[0] != REDIS_VAL_BYTEA)
-			redis_verify_text(key);
+			key = redis_text_in(key, strlen(key), festate->convert_utf8);
 		if (data != NULL && !has_bytea && !has_array)
-			redis_verify_text(data);
+			data = redis_text_in(data, strlen(data), festate->convert_utf8);
 		if (scores != NULL && festate->natts >= 3 &&
 			festate->val_types[2] != REDIS_VAL_BYTEA)
-			redis_verify_text(scores);
+			scores = redis_text_in(scores, strlen(scores),
+								   festate->convert_utf8);
 
 		if (has_bytea || has_array || festate->with_scores)
 		{
@@ -4074,15 +4113,16 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 	if (found)
 	{
 		/*
-		 * Check the encoding of every string bound for a text-like column:
+		 * Convert (or, with convert_utf8 off, check the encoding of) every
+		 * string bound for a text-like column:
 		 * key fills column 0 and data column 1. A geo table's coordinates
 		 * are numbers formatted by Redis.
 		 */
 		if (key != NULL && festate->val_types[0] != REDIS_VAL_BYTEA)
-			redis_verify_text(key);
+			key = redis_text_in(key, strlen(key), festate->convert_utf8);
 		if (data != NULL && festate->natts > 1 &&
 			festate->val_types[1] != REDIS_VAL_BYTEA)
-			redis_verify_text(data);
+			data = redis_text_in(data, strlen(data), festate->convert_utf8);
 
 		if (has_bytea)
 		{
@@ -4399,32 +4439,43 @@ redisGetQual(Node *node, TupleDesc tupdesc, PlanState *planstate,
 }
 
 /*
- * redis_verify_text
- *		Reject a Redis string that is not valid in the database encoding.
+ * redis_text_in
+ *		Turn a Redis string bound for a text-like column into the database
+ *		encoding.
  *
- *		Redis stores bytes. The text input functions, and CStringGetTextDatum,
- *		take a C string as it is, so a value that is not valid in the
- *		database encoding would otherwise reach a text column unchecked, and
- *		anything that later copies it into a table stores the invalid bytes.
- *		Array elements already get this check in
- *		append_quoted_array_element() and process_redis_array(); this applies
- *		it to the scalar key and value as well. Values that are not text
- *		belong in a bytea column, which keeps the bytes as they are.
+ *		Redis stores bytes, and redis_fdw takes the text in it to be UTF-8
+ *		(issue #102): with convert on, the string is converted from UTF-8,
+ *		which also rejects a string that is not valid UTF-8, or that holds a
+ *		character the database encoding has no equivalent for. With convert
+ *		off, it is passed through as before, only checked to be valid in the
+ *		database encoding: the text input functions, and CStringGetTextDatum,
+ *		take a C string as it is, so a value that is not valid would otherwise
+ *		reach a text column unchecked. Values that are not text belong in a
+ *		bytea column, which never comes here.
  *
- *		The length is strlen(str), not the length Redis reported, because
- *		that is the length the callers of this store: CStringGetTextDatum()
- *		and the type input functions both stop at the first NUL byte, so a
- *		value holding one is stored truncated there, and the check has to
- *		cover what is stored rather than what was read. The two array call
- *		sites keep calling pg_verifymbstr() directly for the same reason read
- *		the other way round: cstring_to_text_with_len() stores the full
- *		Redis-reported length, NUL bytes and all, so all of it has to be
- *		verified and this helper would check too little.
+ *		The result is NUL-terminated and may be s itself. Both checks reject
+ *		a NUL byte, so its strlen() is its length. The scalar callers pass
+ *		strlen(str), not the length Redis reported, because what they store
+ *		stops at the first NUL byte; the array callers pass the Redis length,
+ *		because cstring_to_text_with_len() would store all of it.
  */
-static inline void
-redis_verify_text(const char *str)
+static char *
+redis_text_in(const char *s, int len, bool convert)
 {
-	pg_verifymbstr(str, strlen(str), false);
+	char	   *res;
+
+	if (convert)
+		res = pg_any_to_server(s, len, PG_UTF8);
+	else
+	{
+		pg_verifymbstr(s, len, false);
+		res = (char *) s;
+	}
+
+	if (res == s && s[len] != '\0')
+		res = pnstrdup(s, len);
+
+	return res;
 }
 
 /*
@@ -4433,12 +4484,22 @@ redis_verify_text(const char *str)
  *		backslash-escaped PostgreSQL array literal element.
  */
 static void
-append_quoted_array_element(StringInfo buf, const char *str, int len)
+append_quoted_array_element(StringInfo buf, const char *str, int len,
+							bool convert)
 {
 	char	   *quoted;
 	char	   *crs;
 
-	pg_verifymbstr(str, len, false);
+	/*
+	 * Check each element in full here, in the encoding it is in, because the
+	 * literal is built as a C string and an element with a NUL byte would
+	 * cut it short unseen; both checks reject one. The whole literal is
+	 * converted later, by the caller of redis_array_to_text.
+	 */
+	if (convert)
+		pg_verify_mbstr(PG_UTF8, str, len, false);
+	else
+		pg_verifymbstr(str, len, false);
 	quoted = palloc(len * 2 + 3);
 	crs = quoted;
 	*crs++ = '"';
@@ -4460,7 +4521,7 @@ append_quoted_array_element(StringInfo buf, const char *str, int len)
  *		Used for scalar text columns that receive array data from Redis.
  */
 static char *
-redis_array_to_text(redisReply *reply, int offset, int stride)
+redis_array_to_text(redisReply *reply, int offset, int stride, bool convert)
 {
 	StringInfo	res = makeStringInfo();
 	bool		need_sep = false;
@@ -4483,7 +4544,7 @@ redis_array_to_text(redisReply *reply, int offset, int stride)
 		{
 			case REDIS_REPLY_STATUS:
 			case REDIS_REPLY_STRING:
-				append_quoted_array_element(res, ir->str, ir->len);
+				append_quoted_array_element(res, ir->str, ir->len, convert);
 				break;
 			case REDIS_REPLY_INTEGER:
 				appendStringInfo(res, "%lld", ir->integer);
@@ -4504,10 +4565,11 @@ redis_array_to_text(redisReply *reply, int offset, int stride)
  * process_redis_array
  *		Build a text[] or bytea[] datum from a Redis array reply.
  *		For bytea, this preserves binary data including embedded NUL bytes.
- *		For text, validates UTF-8 encoding.
+ *		For text, converts from UTF-8 when convert is on (see redis_text_in).
  */
 static Datum
-process_redis_array(redisReply *reply, Oid elem_type, int offset, int stride)
+process_redis_array(redisReply *reply, Oid elem_type, int offset, int stride,
+					bool convert)
 {
 	Datum	   *elems;
 	int			nelems = (reply->elements > offset)
@@ -4562,15 +4624,21 @@ process_redis_array(redisReply *reply, Oid elem_type, int offset, int stride)
 				}
 				else if (is_text)
 				{
-					pg_verifymbstr(ir->str, ir->len, false);
-					elems[n] = PointerGetDatum(cstring_to_text_with_len(ir->str, ir->len));
+					char	   *val = redis_text_in(ir->str, ir->len, convert);
+
+					elems[n] = PointerGetDatum(cstring_to_text(val));
 				}
 				else
 				{
-					char	   *val = pnstrdup(ir->str, ir->len);
+					/*
+					 * Converted when convert is on; with it off, passed to
+					 * the input function unchecked, as before.
+					 */
+					char	   *val = convert ?
+						redis_text_in(ir->str, ir->len, true) :
+						pnstrdup(ir->str, ir->len);
 
 					elems[n] = InputFunctionCall(&inputproc, val, typioparam, -1);
-					pfree(val);
 				}
 				break;
 			case REDIS_REPLY_INTEGER:
@@ -4789,6 +4857,7 @@ redisBeginForeignModify(ModifyTableState *mtstate,
 	fmstate->keyset = table_options.keyset;
 	fmstate->singleton_key = table_options.singleton_key;
 	fmstate->batch_size = table_options.batch_size > 0 ? table_options.batch_size : 1;
+	fmstate->convert_utf8 = table_options.convert_utf8;
 	fmstate->singleton_key_len = table_options.singleton_key ? strlen(table_options.singleton_key) : 0;
 	fmstate->table_type = table_options.table_type;
 	fmstate->geo_ewkt = table_options.geo_ewkt;

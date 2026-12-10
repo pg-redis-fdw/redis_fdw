@@ -1,0 +1,662 @@
+-- Encoding conversion (issue #102). Text in Redis is UTF-8, and redis_fdw
+-- converts it to and from the database encoding unless convert_utf8 is off.
+-- The cases need a non-UTF-8 database, so the module creates its own, and
+-- sets the client encoding to UTF8 after every \connect: this file is UTF-8,
+-- and psql would otherwise default to the database encoding and misread it.
+\i test/common/prologue.sql
+-- Shared prologue for every redis_fdw test module.
+-- psql -a echoes this file into every expected output.
+--
+-- Adding a module? See test/README.md. This file cannot guard db 15 on your
+-- behalf: it only sets db15_not_empty, and your module must act on it.
+-- Refuse by default, and only clear the flag once we have positively counted an
+-- empty keyspace. Everything below can fail -- redis-cli missing, redis down --
+-- and a \gset that never runs leaves the variable unset, at which point \if
+-- skips its entire block, \q included, and the module would run on and flush a
+-- database it was meant to protect. Starting from "not empty" makes every such
+-- failure refuse instead.
+\set db15_not_empty true
+-- DBSIZE, rather than counting rows through the foreign tables, for two
+-- reasons: it sees keys of every type, including ones this FDW cannot read and
+-- would silently skip; and it does not route the safety check through the code
+-- under test. \copy runs the program client-side, like the \! calls elsewhere
+-- in this suite, so it needs no server-side execution privilege.
+create temp table redis_dbsize(n bigint);
+\copy redis_dbsize from program 'redis-cli -n 15 dbsize'
+select n <> 0 as db15_not_empty from redis_dbsize \gset
+drop table redis_dbsize;
+create server localredis foreign data wrapper redis_fdw;
+create user mapping for public server localredis;
+-- the default scalar view of db 15, used by the scalar and joins_and_cursors
+-- modules
+create foreign table db15(key text, value text)
+       server localredis
+       options (database '15');
+-- set results come back in arbitrary order; atsort() makes them predictable
+CREATE OR REPLACE FUNCTION atsort( a text[])
+ RETURNS text[]
+ LANGUAGE sql
+ IMMUTABLE  STRICT
+AS $function$
+  select array(select unnest($1) order by 1)
+$function$;
+\if :db15_not_empty
+\echo 'db 15 is not empty - refusing to run rather than destroy data'
+\q
+\endif
+select current_database() as regress_db \gset
+-- ================
+-- conversion in a LATIN1 database
+-- ================
+drop database if exists regress_redis_enc_latin1;
+NOTICE:  database "regress_redis_enc_latin1" does not exist, skipping
+create database regress_redis_enc_latin1 encoding 'LATIN1' locale 'C' template template0;
+\connect regress_redis_enc_latin1
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table enc_s(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_');
+create foreign table enc_b(key text, value bytea) server enc
+       options (database '15', tablekeyprefix 'enc_');
+create foreign table enc_l(key text, value text[]) server enc
+       options (database '15', tabletype 'list', tablekeyprefix 'enc_l');
+create foreign table enc_lt(key text, value text) server enc
+       options (database '15', tabletype 'list', tablekeyprefix 'enc_l');
+create foreign table enc_raw(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_', convert_utf8 'false');
+\! redis-cli -n 15 set enc_e 'é' > /dev/null
+\! redis-cli -n 15 set enc_euro '€' > /dev/null
+\! redis-cli -n 15 rpush enc_l1 'à' 'b' 'ç' > /dev/null
+-- a UTF-8 value reads back converted
+select * from enc_s where key = 'enc_e';
+  key  | value 
+-------+-------
+ enc_e | é
+(1 row)
+
+-- a character LATIN1 cannot hold is an error, not mojibake
+select * from enc_s where key = 'enc_euro';
+ERROR:  character with byte sequence 0xe2 0x82 0xac in encoding "UTF8" has no equivalent in encoding "LATIN1"
+-- array elements are converted
+select * from enc_l where key = 'enc_l1';
+  key   |  value  
+--------+---------
+ enc_l1 | {à,b,ç}
+(1 row)
+
+-- and so is an array literal built for a text column, once
+select * from enc_lt where key = 'enc_l1';
+  key   |     value     
+--------+---------------
+ enc_l1 | {"à","b","ç"}
+(1 row)
+
+-- bytea is never converted
+select * from enc_b where key = 'enc_e';
+  key  | value  
+-------+--------
+ enc_e | \xc3a9
+(1 row)
+
+-- convert_utf8 off: the bytes pass through, read as LATIN1
+select * from enc_raw where key = 'enc_e';
+  key  | value 
+-------+-------
+ enc_e | Ã©
+(1 row)
+
+create foreign table enc_h(key text, value text[]) server enc
+       options (database '15', tabletype 'hash', tablekeyprefix 'enc_h');
+create foreign table enc_pfx(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_clé_');
+-- what is written is UTF-8
+insert into enc_s values ('enc_ins', 'é');
+\! redis-cli -n 15 --no-raw get enc_ins
+"\xc3\xa9"
+-- a pushed-down non-ASCII key is looked up in UTF-8, and comes back converted
+\! redis-cli -n 15 set 'enc_clé' v > /dev/null
+select * from enc_s where key = 'enc_clé';
+   key   | value 
+---------+-------
+ enc_clé | v
+(1 row)
+
+-- a non-ASCII key prefix matches keys other clients wrote, and checks inserts
+\! redis-cli -n 15 set 'enc_clé_a' x > /dev/null
+select * from enc_pfx;
+    key    | value 
+-----------+-------
+ enc_clé_a | x
+(1 row)
+
+insert into enc_pfx values ('enc_clé_b', 'y');
+select * from enc_pfx where key = 'enc_clé_b';
+    key    | value 
+-----------+-------
+ enc_clé_b | y
+(1 row)
+
+insert into enc_pfx values ('enc_cle_c', 'z');
+ERROR:  key 'enc_cle_c' does not match table key prefix 'enc_cl\xc3\xa9_'
+-- hash fields and values are converted both ways
+insert into enc_h values ('enc_h1', '{fé,và}');
+\! redis-cli -n 15 --no-raw hgetall enc_h1
+1) "f\xc3\xa9"
+2) "v\xc3\xa0"
+select * from enc_h where key = 'enc_h1';
+  key   |  value  
+--------+---------
+ enc_h1 | {fé,và}
+(1 row)
+
+-- convert_utf8 off writes the database's own bytes
+insert into enc_raw values ('enc_rawins', 'é');
+\! redis-cli -n 15 --no-raw get enc_rawins
+"\xe9"
+-- the table's setting wins over the server's, either way
+alter server enc options (add convert_utf8 'false');
+alter foreign table enc_s options (add convert_utf8 'true');
+select * from enc_s where key = 'enc_e';
+  key  | value 
+-------+-------
+ enc_e | é
+(1 row)
+
+select * from enc_b where key = 'enc_e';
+  key  | value  
+-------+--------
+ enc_e | \xc3a9
+(1 row)
+
+select * from enc_raw where key = 'enc_e';
+  key  | value 
+-------+-------
+ enc_e | Ã©
+(1 row)
+
+alter foreign table enc_s options (drop convert_utf8);
+select * from enc_s where key = 'enc_e';
+  key  | value 
+-------+-------
+ enc_e | Ã©
+(1 row)
+
+alter server enc options (drop convert_utf8);
+-- a message quoting a non-ASCII key escapes it, rather than raise again
+insert into enc_s values ('enc_clé', 'w');
+ERROR:  key already exists: enc_cl\xc3\xa9
+-- and so does one raised when Redis refuses a write: here the key set is a
+-- string, so SADD fails. Only the message's own part is shown; the rest is
+-- Redis's wording.
+\! redis-cli -n 15 set enc_ks notaset > /dev/null
+create foreign table enc_kst(key text, value text) server enc
+       options (database '15', tablekeyset 'enc_ks');
+do $$
+begin
+  insert into enc_kst values ('enc_ksé', 'v');
+exception when others then
+  raise notice '%', split_part(sqlerrm, ':', 1);
+end
+$$;
+NOTICE:  could not add keyset element enc_ks\xc3\xa9
+\connect :"regress_db"
+drop database regress_redis_enc_latin1;
+\! redis-cli -n 15 del enc_e enc_euro enc_l1 enc_ins 'enc_clé' 'enc_clé_a' 'enc_clé_b' enc_h1 enc_rawins enc_ks 'enc_ksé' > /dev/null
+-- ================
+-- the matrix: twenty pangrams in a handful of encodings
+-- ================
+\! redis-cli < test/redis_utf8_ini > /dev/null
+\set enc UTF8
+\i test/common/encoding_block.sql
+-- One database encoding's run of the encodings matrix, included by
+-- test/sql/encodings.sql with the psql variable "enc" set to the encoding.
+--
+-- For each of the 20 seeded pangrams, read it by key, write it back under
+-- "<key>+", check through a bytea table that the bytes stored are the
+-- seed's own - UTF-8 in, UTF-8 out - and delete the copy. Each key prints one
+-- line: its text, or the error that stopped it, which for a character the
+-- encoding cannot hold is 22P05. Every lookup names its key, so nothing here
+-- depends on the order SCAN lists keys in.
+\set encdb regress_redis_enc_:enc
+drop database if exists :"encdb";
+psql:test/common/encoding_block.sql:12: NOTICE:  database "regress_redis_enc_UTF8" does not exist, skipping
+create database :"encdb" encoding :'enc' locale 'C' template template0;
+\connect :"encdb"
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table u(key text, t text) server enc
+       options (database '15', tablekeyprefix 'utf_');
+create foreign table ub(key text, t bytea) server enc
+       options (database '15', tablekeyprefix 'utf_');
+do $$
+declare
+  k text;
+  v text;
+begin
+  foreach k in array array['utf_ara','utf_arm','utf_aze','utf_bel','utf_bul',
+      'utf_cze','utf_epo','utf_eus','utf_fra','utf_gle','utf_gre','utf_heb',
+      'utf_jap','utf_kor','utf_lav','utf_pol','utf_rus','utf_spa','utf_srp',
+      'utf_ukr']
+  loop
+    begin
+      select t into strict v from u where key = k;
+      insert into u values (k || '+', v);
+      if (select t from ub where key = k || '+') is distinct from
+         (select t from ub where key = k) then
+        raise notice '%: round trip changed the bytes', k;
+      end if;
+      delete from u where key = k || '+';
+      raise notice '%: %', k, v;
+    exception when others then
+      raise notice '%: % %', k, sqlstate, sqlerrm;
+    end;
+  end loop;
+end
+$$;
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ara: أبجد هوَّز حُطّي كلَمُن سَعْفَص قُرِشَت ثَخَدٌ ضَظَغ
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_arm: Բել դղյակի ձախ ժամն օֆ ազգությանը ցպահանջ չճշտած վնաս էր եւ փառք։
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_aze: Zəfər, jaketini də, papağını da götür, bu axşam hava çox soyuq olacaq.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bel: У рудога вераб’я ў сховішчы пад фатэлем ляжаць нейкія гаючыя зёлкі.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bul: Ах, чудна българска земьо, полюшвай цъфтящи жита.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_cze: Zvlášť zákeřný učeň s ďolíčky běží podél zóny úlů.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_epo: Laŭ Ludoviko Zamenhof bongustas freŝa ĉeĥa manĝaĵo kun spicoj.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_eus: Permin gox dabiltzu yoskiñ.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_fra: Dès Noël où un zéphyr haï me vêt de glaçons würmiens je dîne d’exquis rôtis de bœuf au kir à l’aÿ d’âge mûr & cætera !
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gle: Chuaigh bé mhórshách le dlúthspád fíorfhinn trí hata mo dhea-phorcáin bhig.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gre: Τάχιστη αλώπηξ βαφής ψημένη γη, δρασκελίζει υπέρ νωθρού κυνός
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_heb: עטלף אבק נס דרך מזגן שהתפוצץ כי חם
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_jap: いろはにほへと ちりぬるを わかよたれそ つねならむ うゐのおくやま けふこえて あさきゆめみし ゑひもせす.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_kor: 키스의 고유조건은 입술끼리 만나야 하고 특별한 기술은 필요치 않다.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_lav: Ķieģeļu cepējs Edgars Buls fraku un hūti žāvē uz čīkstošām eņģēm.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_pol: Pchnąć w tę łódź jeża lub ośm skrzyń fig.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_rus: Широкая электрификация южных губерний даст мощный толчок подъёму сельского хозяйства.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_spa: Quiere la boca exhausta vid, kiwi, piña y fugaz jamón.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_srp: Ljubavi, Olga, hajde pođi u Fudži i čut ćeš nježnu muziku srca.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ukr: Гей, хлопці, не вспію — на ґанку ваша файна їжа знищується бурундучком.
+\connect :"regress_db"
+drop database :"encdb";
+\set enc EUC_JP
+\i test/common/encoding_block.sql
+-- One database encoding's run of the encodings matrix, included by
+-- test/sql/encodings.sql with the psql variable "enc" set to the encoding.
+--
+-- For each of the 20 seeded pangrams, read it by key, write it back under
+-- "<key>+", check through a bytea table that the bytes stored are the
+-- seed's own - UTF-8 in, UTF-8 out - and delete the copy. Each key prints one
+-- line: its text, or the error that stopped it, which for a character the
+-- encoding cannot hold is 22P05. Every lookup names its key, so nothing here
+-- depends on the order SCAN lists keys in.
+\set encdb regress_redis_enc_:enc
+drop database if exists :"encdb";
+psql:test/common/encoding_block.sql:12: NOTICE:  database "regress_redis_enc_EUC_JP" does not exist, skipping
+create database :"encdb" encoding :'enc' locale 'C' template template0;
+\connect :"encdb"
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table u(key text, t text) server enc
+       options (database '15', tablekeyprefix 'utf_');
+create foreign table ub(key text, t bytea) server enc
+       options (database '15', tablekeyprefix 'utf_');
+do $$
+declare
+  k text;
+  v text;
+begin
+  foreach k in array array['utf_ara','utf_arm','utf_aze','utf_bel','utf_bul',
+      'utf_cze','utf_epo','utf_eus','utf_fra','utf_gle','utf_gre','utf_heb',
+      'utf_jap','utf_kor','utf_lav','utf_pol','utf_rus','utf_spa','utf_srp',
+      'utf_ukr']
+  loop
+    begin
+      select t into strict v from u where key = k;
+      insert into u values (k || '+', v);
+      if (select t from ub where key = k || '+') is distinct from
+         (select t from ub where key = k) then
+        raise notice '%: round trip changed the bytes', k;
+      end if;
+      delete from u where key = k || '+';
+      raise notice '%: %', k, v;
+    exception when others then
+      raise notice '%: % %', k, sqlstate, sqlerrm;
+    end;
+  end loop;
+end
+$$;
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ara: 22P05 character with byte sequence 0xd8 0xa3 in encoding "UTF8" has no equivalent in encoding "EUC_JP"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_arm: 22P05 character with byte sequence 0xd4 0xb2 in encoding "UTF8" has no equivalent in encoding "EUC_JP"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_aze: 22P05 character with byte sequence 0xc9 0x99 in encoding "UTF8" has no equivalent in encoding "EUC_JP"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bel: У рудога вераб’я ў сховішчы пад фатэлем ляжаць нейкія гаючыя зёлкі.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bul: Ах, чудна българска земьо, полюшвай цъфтящи жита.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_cze: Zvlášť zákeřný učeň s ďolíčky běží podél zóny úlů.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_epo: Laŭ Ludoviko Zamenhof bongustas freŝa ĉeĥa manĝaĵo kun spicoj.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_eus: Permin gox dabiltzu yoskiñ.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_fra: Dès Noël où un zéphyr haï me vêt de glaçons würmiens je dîne d’exquis rôtis de bœuf au kir à l’aÿ d’âge mûr & cætera !
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gle: Chuaigh bé mhórshách le dlúthspád fíorfhinn trí hata mo dhea-phorcáin bhig.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gre: Τάχιστη αλώπηξ βαφής ψημένη γη, δρασκελίζει υπέρ νωθρού κυνός
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_heb: 22P05 character with byte sequence 0xd7 0xa2 in encoding "UTF8" has no equivalent in encoding "EUC_JP"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_jap: いろはにほへと ちりぬるを わかよたれそ つねならむ うゐのおくやま けふこえて あさきゆめみし ゑひもせす.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_kor: 22P05 character with byte sequence 0xed 0x82 0xa4 in encoding "UTF8" has no equivalent in encoding "EUC_JP"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_lav: 22P05 character with byte sequence 0xc4 0xa3 in encoding "UTF8" has no equivalent in encoding "EUC_JP"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_pol: Pchnąć w tę łódź jeża lub ośm skrzyń fig.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_rus: Широкая электрификация южных губерний даст мощный толчок подъёму сельского хозяйства.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_spa: Quiere la boca exhausta vid, kiwi, piña y fugaz jamón.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_srp: Ljubavi, Olga, hajde pođi u Fudži i čut ćeš nježnu muziku srca.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ukr: 22P05 character with byte sequence 0xe2 0x80 0x94 in encoding "UTF8" has no equivalent in encoding "EUC_JP"
+\connect :"regress_db"
+drop database :"encdb";
+\set enc LATIN1
+\i test/common/encoding_block.sql
+-- One database encoding's run of the encodings matrix, included by
+-- test/sql/encodings.sql with the psql variable "enc" set to the encoding.
+--
+-- For each of the 20 seeded pangrams, read it by key, write it back under
+-- "<key>+", check through a bytea table that the bytes stored are the
+-- seed's own - UTF-8 in, UTF-8 out - and delete the copy. Each key prints one
+-- line: its text, or the error that stopped it, which for a character the
+-- encoding cannot hold is 22P05. Every lookup names its key, so nothing here
+-- depends on the order SCAN lists keys in.
+\set encdb regress_redis_enc_:enc
+drop database if exists :"encdb";
+psql:test/common/encoding_block.sql:12: NOTICE:  database "regress_redis_enc_LATIN1" does not exist, skipping
+create database :"encdb" encoding :'enc' locale 'C' template template0;
+\connect :"encdb"
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table u(key text, t text) server enc
+       options (database '15', tablekeyprefix 'utf_');
+create foreign table ub(key text, t bytea) server enc
+       options (database '15', tablekeyprefix 'utf_');
+do $$
+declare
+  k text;
+  v text;
+begin
+  foreach k in array array['utf_ara','utf_arm','utf_aze','utf_bel','utf_bul',
+      'utf_cze','utf_epo','utf_eus','utf_fra','utf_gle','utf_gre','utf_heb',
+      'utf_jap','utf_kor','utf_lav','utf_pol','utf_rus','utf_spa','utf_srp',
+      'utf_ukr']
+  loop
+    begin
+      select t into strict v from u where key = k;
+      insert into u values (k || '+', v);
+      if (select t from ub where key = k || '+') is distinct from
+         (select t from ub where key = k) then
+        raise notice '%: round trip changed the bytes', k;
+      end if;
+      delete from u where key = k || '+';
+      raise notice '%: %', k, v;
+    exception when others then
+      raise notice '%: % %', k, sqlstate, sqlerrm;
+    end;
+  end loop;
+end
+$$;
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ara: 22P05 character with byte sequence 0xd8 0xa3 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_arm: 22P05 character with byte sequence 0xd4 0xb2 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_aze: 22P05 character with byte sequence 0xc9 0x99 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bel: 22P05 character with byte sequence 0xd0 0xa3 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bul: 22P05 character with byte sequence 0xd0 0x90 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_cze: 22P05 character with byte sequence 0xc5 0xa1 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_epo: 22P05 character with byte sequence 0xc5 0xad in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_eus: Permin gox dabiltzu yoskiñ.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_fra: 22P05 character with byte sequence 0xe2 0x80 0x99 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gle: Chuaigh bé mhórshách le dlúthspád fíorfhinn trí hata mo dhea-phorcáin bhig.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gre: 22P05 character with byte sequence 0xce 0xa4 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_heb: 22P05 character with byte sequence 0xd7 0xa2 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_jap: 22P05 character with byte sequence 0xe3 0x81 0x84 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_kor: 22P05 character with byte sequence 0xed 0x82 0xa4 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_lav: 22P05 character with byte sequence 0xc4 0xb6 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_pol: 22P05 character with byte sequence 0xc4 0x85 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_rus: 22P05 character with byte sequence 0xd0 0xa8 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_spa: Quiere la boca exhausta vid, kiwi, piña y fugaz jamón.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_srp: 22P05 character with byte sequence 0xc4 0x91 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ukr: 22P05 character with byte sequence 0xd0 0x93 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+\connect :"regress_db"
+drop database :"encdb";
+\set enc WIN1251
+\i test/common/encoding_block.sql
+-- One database encoding's run of the encodings matrix, included by
+-- test/sql/encodings.sql with the psql variable "enc" set to the encoding.
+--
+-- For each of the 20 seeded pangrams, read it by key, write it back under
+-- "<key>+", check through a bytea table that the bytes stored are the
+-- seed's own - UTF-8 in, UTF-8 out - and delete the copy. Each key prints one
+-- line: its text, or the error that stopped it, which for a character the
+-- encoding cannot hold is 22P05. Every lookup names its key, so nothing here
+-- depends on the order SCAN lists keys in.
+\set encdb regress_redis_enc_:enc
+drop database if exists :"encdb";
+psql:test/common/encoding_block.sql:12: NOTICE:  database "regress_redis_enc_WIN1251" does not exist, skipping
+create database :"encdb" encoding :'enc' locale 'C' template template0;
+\connect :"encdb"
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table u(key text, t text) server enc
+       options (database '15', tablekeyprefix 'utf_');
+create foreign table ub(key text, t bytea) server enc
+       options (database '15', tablekeyprefix 'utf_');
+do $$
+declare
+  k text;
+  v text;
+begin
+  foreach k in array array['utf_ara','utf_arm','utf_aze','utf_bel','utf_bul',
+      'utf_cze','utf_epo','utf_eus','utf_fra','utf_gle','utf_gre','utf_heb',
+      'utf_jap','utf_kor','utf_lav','utf_pol','utf_rus','utf_spa','utf_srp',
+      'utf_ukr']
+  loop
+    begin
+      select t into strict v from u where key = k;
+      insert into u values (k || '+', v);
+      if (select t from ub where key = k || '+') is distinct from
+         (select t from ub where key = k) then
+        raise notice '%: round trip changed the bytes', k;
+      end if;
+      delete from u where key = k || '+';
+      raise notice '%: %', k, v;
+    exception when others then
+      raise notice '%: % %', k, sqlstate, sqlerrm;
+    end;
+  end loop;
+end
+$$;
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ara: 22P05 character with byte sequence 0xd8 0xa3 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_arm: 22P05 character with byte sequence 0xd4 0xb2 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_aze: 22P05 character with byte sequence 0xc9 0x99 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bel: У рудога вераб’я ў сховішчы пад фатэлем ляжаць нейкія гаючыя зёлкі.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bul: Ах, чудна българска земьо, полюшвай цъфтящи жита.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_cze: 22P05 character with byte sequence 0xc3 0xa1 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_epo: 22P05 character with byte sequence 0xc5 0xad in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_eus: 22P05 character with byte sequence 0xc3 0xb1 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_fra: 22P05 character with byte sequence 0xc3 0xa8 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gle: 22P05 character with byte sequence 0xc3 0xa9 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gre: 22P05 character with byte sequence 0xce 0xa4 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_heb: 22P05 character with byte sequence 0xd7 0xa2 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_jap: 22P05 character with byte sequence 0xe3 0x81 0x84 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_kor: 22P05 character with byte sequence 0xed 0x82 0xa4 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_lav: 22P05 character with byte sequence 0xc4 0xb6 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_pol: 22P05 character with byte sequence 0xc4 0x85 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_rus: Широкая электрификация южных губерний даст мощный толчок подъёму сельского хозяйства.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_spa: 22P05 character with byte sequence 0xc3 0xb1 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_srp: 22P05 character with byte sequence 0xc4 0x91 in encoding "UTF8" has no equivalent in encoding "WIN1251"
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ukr: Гей, хлопці, не вспію — на ґанку ваша файна їжа знищується бурундучком.
+\connect :"regress_db"
+drop database :"encdb";
+\set enc SQL_ASCII
+\i test/common/encoding_block.sql
+-- One database encoding's run of the encodings matrix, included by
+-- test/sql/encodings.sql with the psql variable "enc" set to the encoding.
+--
+-- For each of the 20 seeded pangrams, read it by key, write it back under
+-- "<key>+", check through a bytea table that the bytes stored are the
+-- seed's own - UTF-8 in, UTF-8 out - and delete the copy. Each key prints one
+-- line: its text, or the error that stopped it, which for a character the
+-- encoding cannot hold is 22P05. Every lookup names its key, so nothing here
+-- depends on the order SCAN lists keys in.
+\set encdb regress_redis_enc_:enc
+drop database if exists :"encdb";
+psql:test/common/encoding_block.sql:12: NOTICE:  database "regress_redis_enc_SQL_ASCII" does not exist, skipping
+create database :"encdb" encoding :'enc' locale 'C' template template0;
+\connect :"encdb"
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table u(key text, t text) server enc
+       options (database '15', tablekeyprefix 'utf_');
+create foreign table ub(key text, t bytea) server enc
+       options (database '15', tablekeyprefix 'utf_');
+do $$
+declare
+  k text;
+  v text;
+begin
+  foreach k in array array['utf_ara','utf_arm','utf_aze','utf_bel','utf_bul',
+      'utf_cze','utf_epo','utf_eus','utf_fra','utf_gle','utf_gre','utf_heb',
+      'utf_jap','utf_kor','utf_lav','utf_pol','utf_rus','utf_spa','utf_srp',
+      'utf_ukr']
+  loop
+    begin
+      select t into strict v from u where key = k;
+      insert into u values (k || '+', v);
+      if (select t from ub where key = k || '+') is distinct from
+         (select t from ub where key = k) then
+        raise notice '%: round trip changed the bytes', k;
+      end if;
+      delete from u where key = k || '+';
+      raise notice '%: %', k, v;
+    exception when others then
+      raise notice '%: % %', k, sqlstate, sqlerrm;
+    end;
+  end loop;
+end
+$$;
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ara: أبجد هوَّز حُطّي كلَمُن سَعْفَص قُرِشَت ثَخَدٌ ضَظَغ
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_arm: Բել դղյակի ձախ ժամն օֆ ազգությանը ցպահանջ չճշտած վնաս էր եւ փառք։
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_aze: Zəfər, jaketini də, papağını da götür, bu axşam hava çox soyuq olacaq.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bel: У рудога вераб’я ў сховішчы пад фатэлем ляжаць нейкія гаючыя зёлкі.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_bul: Ах, чудна българска земьо, полюшвай цъфтящи жита.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_cze: Zvlášť zákeřný učeň s ďolíčky běží podél zóny úlů.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_epo: Laŭ Ludoviko Zamenhof bongustas freŝa ĉeĥa manĝaĵo kun spicoj.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_eus: Permin gox dabiltzu yoskiñ.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_fra: Dès Noël où un zéphyr haï me vêt de glaçons würmiens je dîne d’exquis rôtis de bœuf au kir à l’aÿ d’âge mûr & cætera !
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gle: Chuaigh bé mhórshách le dlúthspád fíorfhinn trí hata mo dhea-phorcáin bhig.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_gre: Τάχιστη αλώπηξ βαφής ψημένη γη, δρασκελίζει υπέρ νωθρού κυνός
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_heb: עטלף אבק נס דרך מזגן שהתפוצץ כי חם
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_jap: いろはにほへと ちりぬるを わかよたれそ つねならむ うゐのおくやま けふこえて あさきゆめみし ゑひもせす.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_kor: 키스의 고유조건은 입술끼리 만나야 하고 특별한 기술은 필요치 않다.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_lav: Ķieģeļu cepējs Edgars Buls fraku un hūti žāvē uz čīkstošām eņģēm.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_pol: Pchnąć w tę łódź jeża lub ośm skrzyń fig.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_rus: Широкая электрификация южных губерний даст мощный толчок подъёму сельского хозяйства.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_spa: Quiere la boca exhausta vid, kiwi, piña y fugaz jamón.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_srp: Ljubavi, Olga, hajde pođi u Fudži i čut ćeš nježnu muziku srca.
+psql:test/common/encoding_block.sql:47: NOTICE:  utf_ukr: Гей, хлопці, не вспію — на ґанку ваша файна їжа знищується бурундучком.
+\connect :"regress_db"
+drop database :"encdb";
+\! redis-cli < test/redis_utf8_del > /dev/null
+-- ================
+-- EUC_JIS_2004, EUC_TW and MULE_INTERNAL refuse conversion: PostgreSQL converts some UTF-8
+-- characters (C1 controls; CNS planes 3-7) into sequences these encodings
+-- themselves reject, which would put invalid text in the database. With
+-- convert_utf8 off, the bytes pass through as before.
+-- ================
+\! redis-cli -n 15 set enc_ascii plain > /dev/null
+drop database if exists regress_redis_enc_euc_tw;
+NOTICE:  database "regress_redis_enc_euc_tw" does not exist, skipping
+create database regress_redis_enc_euc_tw encoding 'EUC_TW' locale 'C' template template0;
+\connect regress_redis_enc_euc_tw
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table enc_t(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_');
+select * from enc_t where key = 'enc_ascii';
+ERROR:  convert_utf8 is not supported in a database with encoding "EUC_TW"
+DETAIL:  PostgreSQL converts some UTF-8 characters into byte sequences this encoding does not accept.
+HINT:  Set convert_utf8 to false on the server or the table to pass bytes through unchanged.
+alter foreign table enc_t options (add convert_utf8 'false');
+select * from enc_t where key = 'enc_ascii';
+    key    | value 
+-----------+-------
+ enc_ascii | plain
+(1 row)
+
+\connect :"regress_db"
+drop database regress_redis_enc_euc_tw;
+drop database if exists regress_redis_enc_euc_jis_2004;
+NOTICE:  database "regress_redis_enc_euc_jis_2004" does not exist, skipping
+create database regress_redis_enc_euc_jis_2004 encoding 'EUC_JIS_2004' locale 'C' template template0;
+\connect regress_redis_enc_euc_jis_2004
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table enc_t(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_');
+select * from enc_t where key = 'enc_ascii';
+ERROR:  convert_utf8 is not supported in a database with encoding "EUC_JIS_2004"
+DETAIL:  PostgreSQL converts some UTF-8 characters into byte sequences this encoding does not accept.
+HINT:  Set convert_utf8 to false on the server or the table to pass bytes through unchanged.
+alter foreign table enc_t options (add convert_utf8 'false');
+select * from enc_t where key = 'enc_ascii';
+    key    | value 
+-----------+-------
+ enc_ascii | plain
+(1 row)
+
+\connect :"regress_db"
+drop database regress_redis_enc_euc_jis_2004;
+-- MULE_INTERNAL has no UTF-8 conversion at all
+drop database if exists regress_redis_enc_mule;
+NOTICE:  database "regress_redis_enc_mule" does not exist, skipping
+create database regress_redis_enc_mule encoding 'MULE_INTERNAL' locale 'C' template template0;
+\connect regress_redis_enc_mule
+\encoding UTF8
+UTF8: invalid encoding name or conversion procedure not found
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table enc_t(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_');
+select * from enc_t where key = 'enc_ascii';
+ERROR:  convert_utf8 is not supported in a database with encoding "MULE_INTERNAL"
+DETAIL:  PostgreSQL has no conversion between UTF-8 and this encoding.
+HINT:  Set convert_utf8 to false on the server or the table to pass bytes through unchanged.
+alter foreign table enc_t options (add convert_utf8 'false');
+select * from enc_t where key = 'enc_ascii';
+    key    | value 
+-----------+-------
+ enc_ascii | plain
+(1 row)
+
+\connect :"regress_db"
+drop database regress_redis_enc_mule;
+\! redis-cli -n 15 del enc_ascii > /dev/null
+\i test/common/epilogue.sql
+-- Shared epilogue for every redis_fdw test module: assert that the module left
+-- db 15 empty, so the next module starts from nothing and any module can run on
+-- its own.
+--
+-- This asserts rather than flushes. A flush would make the assertion true by
+-- destroying the evidence a failing module left behind. Every key printed below
+-- is a line that is not in the expected file, so the module that leaked is the
+-- first to fail and names the key, instead of the cause being buried in a
+-- refusal from whatever runs next. KEYS, like the prologue's DBSIZE, sees keys
+-- of every type. LC_ALL so a leak of several keys reads the same on every
+-- machine; the passing output is empty either way. See test/README.md.
+\! redis-cli -n 15 keys '*' | LC_ALL=C sort
+
+set client_min_messages = warning;
+drop server localredis cascade;
+reset client_min_messages;

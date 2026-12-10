@@ -2041,21 +2041,28 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 		table_options->convert_utf8 = 1;
 
 	/*
-	 * PostgreSQL converts some UTF-8 characters into byte sequences that
-	 * EUC_JIS_2004 (the C1 controls) and EUC_TW (CNS planes 3 to 7) do not
-	 * accept themselves, and pg_any_to_server() does not check what a
-	 * conversion produced, so such a value would reach the database as
-	 * invalid text. Refuse conversion there rather than let that happen.
+	 * Refuse conversion where it cannot be done right. PostgreSQL has no
+	 * conversion between UTF-8 and MULE_INTERNAL at all. And it converts
+	 * some UTF-8 characters into byte sequences that EUC_JIS_2004 (the C1
+	 * controls) and EUC_TW (CNS planes 3 to 7) do not accept themselves;
+	 * pg_any_to_server() does not check what a conversion produced, so such
+	 * a value would reach the database as invalid text.
 	 */
-	if (table_options->convert_utf8 &&
-		(GetDatabaseEncoding() == PG_EUC_JIS_2004 ||
-		 GetDatabaseEncoding() == PG_EUC_TW))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("convert_utf8 is not supported in a database with encoding \"%s\"",
-						GetDatabaseEncodingName()),
-				 errdetail("PostgreSQL converts some UTF-8 characters into byte sequences this encoding does not accept."),
-				 errhint("Set convert_utf8 to false on the server or the table to pass bytes through unchanged.")));
+	if (table_options->convert_utf8)
+	{
+		int			enc = GetDatabaseEncoding();
+
+		if (enc == PG_MULE_INTERNAL || enc == PG_EUC_JIS_2004 ||
+			enc == PG_EUC_TW)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("convert_utf8 is not supported in a database with encoding \"%s\"",
+							GetDatabaseEncodingName()),
+					 enc == PG_MULE_INTERNAL ?
+					 errdetail("PostgreSQL has no conversion between UTF-8 and this encoding.") :
+					 errdetail("PostgreSQL converts some UTF-8 characters into byte sequences this encoding does not accept."),
+					 errhint("Set convert_utf8 to false on the server or the table to pass bytes through unchanged.")));
+	}
 
 	/*
 	 * Every string redis_fdw holds, compares or sends is in Redis's

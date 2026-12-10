@@ -567,16 +567,15 @@ covers keys, values, array elements and hash fields, and the
 - `bytea` columns are never converted. Use them for binary data.
 - Conversion is refused in `EUC_JIS_2004` and `EUC_TW` databases, where
   PostgreSQL converts some UTF-8 characters into byte sequences those
-  encodings do not accept. Set `convert_utf8` to `false` there.
+  encodings do not accept, and in `MULE_INTERNAL` databases, which PostgreSQL
+  cannot convert to UTF-8 at all. Set `convert_utf8` to `false` there.
 - In an `EUC_JP` database, one character does not survive the trip: U+00A6
   `¦` in Redis reads as U+FFE4 `￤`, so writing the value back, or deleting or
   updating a row whose key holds it, uses the other character. Also, 23
   duplicate NEC and IBM codes (such as the second `Ⅰ`–`Ⅹ` and `№`) are
   written to Redis as the same characters as their standard codes, and read
   back with the standard codes. In every other server encoding, every
-  character converts both ways unchanged, except in `MULE_INTERNAL`, which
-  PostgreSQL cannot convert to UTF-8 at all: non-ASCII text there raises an
-  error unless `convert_utf8` is `false`.
+  character converts both ways unchanged.
 - In a non-UTF-8 database, an error message that quotes a non-ASCII key shows
   its bytes as `\xNN`.
 

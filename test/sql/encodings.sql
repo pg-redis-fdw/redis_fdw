@@ -86,13 +86,26 @@ select * from enc_s where key = 'enc_e';
 alter server enc options (drop convert_utf8);
 -- a message quoting a non-ASCII key escapes it, rather than raise again
 insert into enc_s values ('enc_clé', 'w');
+-- and so does one raised when Redis refuses a write: here the key set is a
+-- string, so SADD fails. Only the message's own part is shown; the rest is
+-- Redis's wording.
+\! redis-cli -n 15 set enc_ks notaset > /dev/null
+create foreign table enc_kst(key text, value text) server enc
+       options (database '15', tablekeyset 'enc_ks');
+do $$
+begin
+  insert into enc_kst values ('enc_ksé', 'v');
+exception when others then
+  raise notice '%', split_part(sqlerrm, ':', 1);
+end
+$$;
 
 \connect :"regress_db"
 drop database regress_redis_enc_latin1;
-\! redis-cli -n 15 del enc_e enc_euro enc_l1 enc_ins 'enc_clé' 'enc_clé_a' 'enc_clé_b' enc_h1 enc_rawins > /dev/null
+\! redis-cli -n 15 del enc_e enc_euro enc_l1 enc_ins 'enc_clé' 'enc_clé_a' 'enc_clé_b' enc_h1 enc_rawins enc_ks 'enc_ksé' > /dev/null
 
 -- ================
--- the matrix: mkgrgis's pangrams in a handful of encodings
+-- the matrix: twenty pangrams in a handful of encodings
 -- ================
 \! redis-cli < test/redis_utf8_ini > /dev/null
 \set enc UTF8

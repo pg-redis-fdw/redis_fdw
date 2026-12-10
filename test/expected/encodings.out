@@ -1,0 +1,129 @@
+-- Encoding conversion (issue #102). Text in Redis is UTF-8, and redis_fdw
+-- converts it to and from the database encoding unless convert_utf8 is off.
+-- The cases need a non-UTF-8 database, so the module creates its own, and
+-- sets the client encoding to UTF8 after every \connect: this file is UTF-8,
+-- and psql would otherwise default to the database encoding and misread it.
+\i test/common/prologue.sql
+-- Shared prologue for every redis_fdw test module.
+-- psql -a echoes this file into every expected output.
+--
+-- Adding a module? See test/README.md. This file cannot guard db 15 on your
+-- behalf: it only sets db15_not_empty, and your module must act on it.
+-- Refuse by default, and only clear the flag once we have positively counted an
+-- empty keyspace. Everything below can fail -- redis-cli missing, redis down --
+-- and a \gset that never runs leaves the variable unset, at which point \if
+-- skips its entire block, \q included, and the module would run on and flush a
+-- database it was meant to protect. Starting from "not empty" makes every such
+-- failure refuse instead.
+\set db15_not_empty true
+-- DBSIZE, rather than counting rows through the foreign tables, for two
+-- reasons: it sees keys of every type, including ones this FDW cannot read and
+-- would silently skip; and it does not route the safety check through the code
+-- under test. \copy runs the program client-side, like the \! calls elsewhere
+-- in this suite, so it needs no server-side execution privilege.
+create temp table redis_dbsize(n bigint);
+\copy redis_dbsize from program 'redis-cli -n 15 dbsize'
+select n <> 0 as db15_not_empty from redis_dbsize \gset
+drop table redis_dbsize;
+create server localredis foreign data wrapper redis_fdw;
+create user mapping for public server localredis;
+-- the default scalar view of db 15, used by the scalar and joins_and_cursors
+-- modules
+create foreign table db15(key text, value text)
+       server localredis
+       options (database '15');
+-- set results come back in arbitrary order; atsort() makes them predictable
+CREATE OR REPLACE FUNCTION atsort( a text[])
+ RETURNS text[]
+ LANGUAGE sql
+ IMMUTABLE  STRICT
+AS $function$
+  select array(select unnest($1) order by 1)
+$function$;
+\if :db15_not_empty
+\echo 'db 15 is not empty - refusing to run rather than destroy data'
+\q
+\endif
+select current_database() as regress_db \gset
+-- ================
+-- conversion in a LATIN1 database
+-- ================
+drop database if exists regress_redis_enc_latin1;
+NOTICE:  database "regress_redis_enc_latin1" does not exist, skipping
+create database regress_redis_enc_latin1 encoding 'LATIN1' locale 'C' template template0;
+\connect regress_redis_enc_latin1
+\encoding UTF8
+create extension redis_fdw;
+create server enc foreign data wrapper redis_fdw;
+create user mapping for public server enc;
+create foreign table enc_s(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_');
+create foreign table enc_b(key text, value bytea) server enc
+       options (database '15', tablekeyprefix 'enc_');
+create foreign table enc_l(key text, value text[]) server enc
+       options (database '15', tabletype 'list', tablekeyprefix 'enc_l');
+create foreign table enc_lt(key text, value text) server enc
+       options (database '15', tabletype 'list', tablekeyprefix 'enc_l');
+create foreign table enc_raw(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_', convert_utf8 'false');
+\! redis-cli -n 15 set enc_e 'é' > /dev/null
+\! redis-cli -n 15 set enc_euro '€' > /dev/null
+\! redis-cli -n 15 rpush enc_l1 'à' 'b' 'ç' > /dev/null
+-- a UTF-8 value reads back converted
+select * from enc_s where key = 'enc_e';
+  key  | value 
+-------+-------
+ enc_e | é
+(1 row)
+
+-- a character LATIN1 cannot hold is an error, not mojibake
+select * from enc_s where key = 'enc_euro';
+ERROR:  character with byte sequence 0xe2 0x82 0xac in encoding "UTF8" has no equivalent in encoding "LATIN1"
+-- array elements are converted
+select * from enc_l where key = 'enc_l1';
+  key   |  value  
+--------+---------
+ enc_l1 | {à,b,ç}
+(1 row)
+
+-- and so is an array literal built for a text column, once
+select * from enc_lt where key = 'enc_l1';
+  key   |     value     
+--------+---------------
+ enc_l1 | {"à","b","ç"}
+(1 row)
+
+-- bytea is never converted
+select * from enc_b where key = 'enc_e';
+  key  | value  
+-------+--------
+ enc_e | \xc3a9
+(1 row)
+
+-- convert_utf8 off: the bytes pass through, read as LATIN1
+select * from enc_raw where key = 'enc_e';
+  key  | value 
+-------+-------
+ enc_e | Ã©
+(1 row)
+
+\connect :"regress_db"
+drop database regress_redis_enc_latin1;
+\! redis-cli -n 15 del enc_e enc_euro enc_l1 > /dev/null
+\i test/common/epilogue.sql
+-- Shared epilogue for every redis_fdw test module: assert that the module left
+-- db 15 empty, so the next module starts from nothing and any module can run on
+-- its own.
+--
+-- This asserts rather than flushes. A flush would make the assertion true by
+-- destroying the evidence a failing module left behind. Every key printed below
+-- is a line that is not in the expected file, so the module that leaked is the
+-- first to fail and names the key, instead of the cause being buried in a
+-- refusal from whatever runs next. KEYS, like the prologue's DBSIZE, sees keys
+-- of every type. LC_ALL so a leak of several keys reads the same on every
+-- machine; the passing output is empty either way. See test/README.md.
+\! redis-cli -n 15 keys '*' | LC_ALL=C sort
+
+set client_min_messages = warning;
+drop server localredis cascade;
+reset client_min_messages;

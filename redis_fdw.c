@@ -5960,7 +5960,7 @@ redisExecForeignInsert(EState *estate,
 									keyval, strlen(keyval));
 			check_reply(sreply, context, RTYPE(REDIS_REPLY_INTEGER),
 						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"could not add keyset element %s", keyval);
+						"could not add keyset element %s", redis_message_text(keyval, fmstate->convert_utf8));
 			freeReplyObject(sreply);
 		}
 	}
@@ -6055,7 +6055,7 @@ redisExecForeignDelete(EState *estate,
 
 		check_reply(reply, context, RTYPE(REDIS_REPLY_INTEGER),
 					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"failed to delete keyset element %s", keyval);
+					"failed to delete keyset element %s", redis_message_text(keyval, fmstate->convert_utf8));
 		freeReplyObject(reply);
 
 	}
@@ -6735,7 +6735,7 @@ redisExecForeignUpdate(EState *estate,
 			ereply = redis_command1(context, "EXISTS", newkey, strlen(newkey));
 			check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failed checking key existence %s", newkey);
+						"failed checking key existence %s", redis_message_text(newkey, fmstate->convert_utf8));
 			ok = ereply->type == REDIS_REPLY_INTEGER && ereply->integer == 0;
 		}
 		else
@@ -6766,7 +6766,7 @@ redisExecForeignUpdate(EState *estate,
 			{
 				check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER) | RTYPE(REDIS_REPLY_NIL),
 							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"failed checking key existence %s", keyval);
+							"failed checking key existence %s", redis_message_text(keyval, fmstate->convert_utf8));
 
 				if (fmstate->table_type != PG_REDIS_ZSET_TABLE &&
 					fmstate->table_type != PG_REDIS_GEO_TABLE)
@@ -6841,7 +6841,7 @@ redisExecForeignUpdate(EState *estate,
 										newkey, strlen(newkey));
 				check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"adding keyset element %s", newkey);
+							"adding keyset element %s", redis_message_text(newkey, fmstate->convert_utf8));
 				freeReplyObject(ereply);
 
 				ereply = redis_command2(context, "SREM",
@@ -6849,7 +6849,7 @@ redisExecForeignUpdate(EState *estate,
 										keyval, strlen(keyval));
 				check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"deleting keyset element %s", keyval);
+							"deleting keyset element %s", redis_message_text(keyval, fmstate->convert_utf8));
 				freeReplyObject(ereply);
 			}
 		}
@@ -6875,7 +6875,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, data, len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_STATUS),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting value %s", newkey);
+									"setting value %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -6899,7 +6899,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, new_data, new_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting value %s", newkey);
+									"setting value %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 
 						ereply = redis_command(context, "SREM",
@@ -6907,7 +6907,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, key_data, key_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing value %s", keyval);
+									"removing value %s", redis_message_text(keyval, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -6962,7 +6962,7 @@ redisExecForeignUpdate(EState *estate,
 											   priority, priority_len, new_data, new_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting element %s", newkey);
+									"setting element %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 
 						ereply = redis_command(context, "ZREM",
@@ -6970,7 +6970,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, key_data, key_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing set element %s", keyval);
+									"removing set element %s", redis_message_text(keyval, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -7013,7 +7013,7 @@ redisExecForeignUpdate(EState *estate,
 						ereply = redis_exec_argv(context, 5, argv, argvlen);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting element %s", newkey);
+									"setting element %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 
 						ereply = redis_command(context, "ZREM",
@@ -7021,7 +7021,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, key_data, key_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing set element %s", keyval);
+									"removing set element %s", redis_message_text(keyval, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -7068,7 +7068,7 @@ redisExecForeignUpdate(EState *estate,
 											   newkey_data, newkey_len, val_data, val_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"adding hash element %s", newkey);
+									"adding hash element %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 
 						ereply = redis_command(context, "HDEL",
@@ -7076,7 +7076,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, key_data, key_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing hash element %s", keyval);
+									"removing hash element %s", redis_message_text(keyval, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -7291,7 +7291,7 @@ redisExecForeignUpdate(EState *estate,
 								newkey_data, newkey_len);
 		check_reply(ereply, context, RTYPE(REDIS_REPLY_STATUS),
 					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"could not replace key %s", newkey);
+					"could not replace key %s", redis_message_text(newkey, fmstate->convert_utf8));
 		freeReplyObject(ereply);
 	}
 	return slot;

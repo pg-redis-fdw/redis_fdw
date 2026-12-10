@@ -91,4 +91,20 @@ insert into enc_s values ('enc_clé', 'w');
 drop database regress_redis_enc_latin1;
 \! redis-cli -n 15 del enc_e enc_euro enc_l1 enc_ins 'enc_clé' 'enc_clé_a' 'enc_clé_b' enc_h1 enc_rawins > /dev/null
 
+-- ================
+-- the matrix: mkgrgis's pangrams in a handful of encodings
+-- ================
+\! redis-cli < test/redis_utf8_ini > /dev/null
+\set enc UTF8
+\i test/common/encoding_block.sql
+\set enc EUC_JP
+\i test/common/encoding_block.sql
+\set enc LATIN1
+\i test/common/encoding_block.sql
+\set enc WIN1251
+\i test/common/encoding_block.sql
+\set enc SQL_ASCII
+\i test/common/encoding_block.sql
+\! redis-cli < test/redis_utf8_del > /dev/null
+
 \i test/common/epilogue.sql

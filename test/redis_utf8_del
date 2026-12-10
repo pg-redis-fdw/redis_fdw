@@ -1,0 +1,22 @@
+select 15
+
+del utf_jap
+del utf_bul
+del utf_rus
+del utf_aze
+del utf_arm
+del utf_ukr
+del utf_eus
+del utf_bel
+del utf_gre
+del utf_gle
+del utf_spa
+del utf_kor
+del utf_lav
+del utf_pol
+del utf_fra
+del utf_srp
+del utf_epo
+del utf_cze
+del utf_ara
+del utf_heb

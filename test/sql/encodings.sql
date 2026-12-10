@@ -51,8 +51,44 @@ select * from enc_b where key = 'enc_e';
 -- convert_utf8 off: the bytes pass through, read as LATIN1
 select * from enc_raw where key = 'enc_e';
 
+create foreign table enc_h(key text, value text[]) server enc
+       options (database '15', tabletype 'hash', tablekeyprefix 'enc_h');
+create foreign table enc_pfx(key text, value text) server enc
+       options (database '15', tablekeyprefix 'enc_clé_');
+
+-- what is written is UTF-8
+insert into enc_s values ('enc_ins', 'é');
+\! redis-cli -n 15 --no-raw get enc_ins
+-- a pushed-down non-ASCII key is looked up in UTF-8, and comes back converted
+\! redis-cli -n 15 set 'enc_clé' v > /dev/null
+select * from enc_s where key = 'enc_clé';
+-- a non-ASCII key prefix matches keys other clients wrote, and checks inserts
+\! redis-cli -n 15 set 'enc_clé_a' x > /dev/null
+select * from enc_pfx;
+insert into enc_pfx values ('enc_clé_b', 'y');
+select * from enc_pfx where key = 'enc_clé_b';
+insert into enc_pfx values ('enc_cle_c', 'z');
+-- hash fields and values are converted both ways
+insert into enc_h values ('enc_h1', '{fé,và}');
+\! redis-cli -n 15 --no-raw hgetall enc_h1
+select * from enc_h where key = 'enc_h1';
+-- convert_utf8 off writes the database's own bytes
+insert into enc_raw values ('enc_rawins', 'é');
+\! redis-cli -n 15 --no-raw get enc_rawins
+-- the table's setting wins over the server's, either way
+alter server enc options (add convert_utf8 'false');
+alter foreign table enc_s options (add convert_utf8 'true');
+select * from enc_s where key = 'enc_e';
+select * from enc_b where key = 'enc_e';
+select * from enc_raw where key = 'enc_e';
+alter foreign table enc_s options (drop convert_utf8);
+select * from enc_s where key = 'enc_e';
+alter server enc options (drop convert_utf8);
+-- a message quoting a non-ASCII key escapes it, rather than raise again
+insert into enc_s values ('enc_clé', 'w');
+
 \connect :"regress_db"
 drop database regress_redis_enc_latin1;
-\! redis-cli -n 15 del enc_e enc_euro enc_l1 > /dev/null
+\! redis-cli -n 15 del enc_e enc_euro enc_l1 enc_ins 'enc_clé' 'enc_clé_a' 'enc_clé_b' enc_h1 enc_rawins > /dev/null
 
 \i test/common/epilogue.sql

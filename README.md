@@ -154,6 +154,12 @@ Usage
   default for every foreign table on this server that does not set its own.
   See the `dedup` table option below.
 
+- **convert_utf8** as *boolean*, optional, default `true`
+
+  Take text in Redis to be UTF-8, and convert it to and from the database
+  encoding. Supplies the default for every foreign table on this server that
+  does not set its own. See [Character set handling](#character-set-handling).
+
 ## CREATE USER MAPPING options
 
 `redis_fdw` accepts the following options via the `CREATE USER MAPPING`
@@ -269,6 +275,13 @@ don't use a single object.
   and a lookup of one key (`WHERE key = ...`) can't list a key twice, so there
   it is accepted and has no effect. The cost is memory for the length of the
   scan: roughly the total size of the keys listed, plus some overhead per key.
+
+- **convert_utf8** as *boolean*, optional, default `true`
+
+  Take text in this table's keys and values to be UTF-8, and convert it to
+  and from the database encoding. `false` passes the bytes through as they
+  are. Overrides the server's `convert_utf8` if both are set. See
+  [Character set handling](#character-set-handling).
 
 You can only have one of `tablekeyset` and `tablekeyprefix`, and if you use
 `singleton_key` you can't have either.
@@ -540,10 +553,30 @@ For more details on generated columns see:
 Character set handling
 ----------------------
 
-All strings from Redis are interpreted acording to the PostgreSQL database's server encoding.
-Redis supports UTF-8 only data. It's not a problem if the PostgreSQL server encoding is UTF-8.
-Behaviour with non-UTF8 PostgreSQL servers is undefined and untested.
-It is not recommended to use `redis_fdw` with non UTF-8 PostgreSQL databases.
+Redis strings are bytes. Nearly every Redis client stores text as UTF-8, and
+`redis_fdw` does the same: text read from Redis is converted from UTF-8 to
+the database encoding, and text written to Redis is converted to UTF-8. That
+covers keys, values, array elements and hash fields, and the
+`tablekeyprefix`, `tablekeyset` and `singleton_key` options.
+
+- In a UTF-8 database nothing is converted; values are only checked to be
+  valid UTF-8.
+- In any other database, a character the database encoding cannot hold
+  raises PostgreSQL's usual `has no equivalent in encoding` error, and a value
+  that is not valid UTF-8 raises `invalid byte sequence for encoding "UTF8"`.
+- `bytea` columns are never converted. Use them for binary data.
+- In a non-UTF-8 database, an error message that quotes a non-ASCII key shows
+  its bytes as `\xNN`.
+
+Setting `convert_utf8` to `false`, on the server or on a table (the table's
+setting wins), turns conversion off: bytes pass through unchanged, and text
+is only checked to be valid in the database encoding, as in earlier releases.
+
+**Upgrading a non-UTF-8 database:** non-ASCII text that earlier releases
+wrote through `redis_fdw` is in the database's own encoding, not UTF-8. With
+conversion on, reading it raises errors and lookups on non-ASCII keys stop
+matching. The data in Redis is unchanged; set `convert_utf8 'false'` on the
+server to keep the old behaviour.
 
 Examples
 --------

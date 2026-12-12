@@ -1,4 +1,4 @@
--- Encoding conversion (issue #102). Text in Redis is UTF-8, and redis_fdw
+-- Encoding conversion. Text in Redis is UTF-8, and redis_fdw
 -- converts it to and from the database encoding unless use_database_encoding
 -- is on.
 -- The cases need a non-UTF-8 database, so the module creates its own, and

@@ -104,9 +104,15 @@ jobs:
       - name: Remove any preinstalled Redis
         run: sudo apt-get purge -y 'redis-*' || true
 
+      # The snapshot suite is NotAutomatic, so apt takes nothing from it -
+      # not even master's own libpq - unless it is named as the target.
       - name: Install PostgreSQL ${{ matrix.pg }}, Valkey, and hiredis
         run: |
-          sudo apt-get install -y \
+          target=
+          if [ "${{ matrix.pg }}" = 20 ]; then
+            target="-t $(lsb_release -cs)-pgdg-snapshot"
+          fi
+          sudo apt-get install -y $target \
             postgresql-${{ matrix.pg }} \
             postgresql-server-dev-${{ matrix.pg }} \
             postgresql-client-${{ matrix.pg }} \

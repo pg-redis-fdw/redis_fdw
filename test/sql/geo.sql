@@ -66,7 +66,7 @@ from db15_w_1key_geo order by value;
 insert into db15_w_1key_geo (value, lat, long) values ('NullLat', NULL, 5);
 insert into db15_w_1key_geo (value, lat, long) values ('NullLong', 5, NULL);
 
--- NaN coordinates are rejected like NULL ones, before reaching Redis (#108)
+-- NaN coordinates are rejected like NULL ones, before reaching Redis
 insert into db15_w_1key_geo (value, lat, long) values ('Pole', 90.0, 'NaN');
 insert into db15_w_1key_geo (value, lat, long) values ('Nowhere', 'NaN', 'NaN');
 insert into db15_w_1key_geo (value, lat, long) values ('Eq', 'NaN', 0.0);
@@ -144,7 +144,7 @@ insert into db15_w_1key_geo_ewkt (value, point) values ('Bad', 'not a point');
 -- a NULL point is rejected (regression: previously a NULL-pointer crash)
 insert into db15_w_1key_geo_ewkt (value, point) values ('Null', NULL);
 
--- NaN and out-of-range points are rejected as for latitude/longitude (#108)
+-- NaN and out-of-range points are rejected as for latitude/longitude
 insert into db15_w_1key_geo_ewkt (value, point) values ('Pole', 'SRID=4326;POINT(NaN 90.0)');
 insert into db15_w_1key_geo_ewkt (value, point) values ('Nowhere', 'SRID=4326;POINT(NaN NaN)');
 insert into db15_w_1key_geo_ewkt (value, point) values ('Eq', 'SRID=4326;POINT(NaN 0.0)');

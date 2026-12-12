@@ -7,6 +7,12 @@ on:
     # checks that the tag names the version META.json declares.
     tags: ['v*']
   pull_request:
+  # PostgreSQL master changes daily while redis_fdw may go weeks without a
+  # push, so run the whole matrix weekly too: that is what catches upstream
+  # breaking us between our own commits. GitHub mails a failed scheduled run
+  # to whoever last changed this cron line.
+  schedule:
+    - cron: '17 6 * * 1'
 
 permissions:
   contents: read
@@ -49,7 +55,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [14, 15, 16, 17, 18, 19]
+        # 20 is PostgreSQL master, from the PGDG nightly snapshot packages
+        # (see the APT repository step). It deliberately has no
+        # continue-on-error: if master breaks redis_fdw, the run fails.
+        # When master becomes 21, move 20 to the release suite and bump the
+        # snapshot version below.
+        pg: [14, 15, 16, 17, 18, 19, 20]
 
     steps:
       - name: Check out repository
@@ -71,6 +82,11 @@ jobs:
                --retry 5 --retry-delay 2 --retry-all-errors \
                https://www.postgresql.org/media/keys/ACCC4CF8.asc
           sudo sh -c 'echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          # Master is not in the release suite; its nightly builds are in
+          # the snapshot suite, under a component named for its version.
+          if [ "${{ matrix.pg }}" = 20 ]; then
+            sudo sh -c 'echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg-snapshot main 20" > /etc/apt/sources.list.d/pgdg-snapshot.list'
+          fi
           sudo apt-get -o Acquire::Retries=3 update
 
       # Install PostgreSQL and Valkey from their standard release packages -

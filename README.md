@@ -567,6 +567,16 @@ covers keys, values, array elements and hash fields, and the
 - In any other database, a character the database encoding cannot hold
   raises PostgreSQL's usual `has no equivalent in encoding` error, and a value
   that is not valid UTF-8 raises `invalid byte sequence for encoding "UTF8"`.
+- A query with no condition on the key reads every key it can reach, and
+  stops with that error at the first key or value the database encoding
+  cannot hold, even if a filter on another column, such as
+  `WHERE value LIKE ...`, would have discarded it: filtering happens after
+  the conversion. Which value comes first depends on Redis's `SCAN` order. So
+  that order decides which key the error names, whether a query with `LIMIT`
+  fails at all, and how much an `UPDATE` or `DELETE` had already changed in
+  Redis when it stopped (see [Limitations](#limitations)). Use a key
+  condition, or a `tablekeyprefix` or `tablekeyset` that holds only text the
+  database can represent.
 - `bytea` columns are never converted. Use them for binary data.
 - Conversion is refused in `EUC_JIS_2004` and `EUC_TW` databases, where
   PostgreSQL converts some UTF-8 characters into byte sequences those

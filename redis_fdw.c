@@ -27,6 +27,7 @@
 #endif
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -647,6 +648,8 @@ static char *redis_format_ewkt_point(const char *long_str, const char *lat_str);
 static void redis_parse_ewkt_point(const char *text,
 								   char **lon, size_t *lon_len,
 								   char **lat, size_t *lat_len);
+static void redis_check_geo_coords(const char *lon, size_t lon_len,
+								   const char *lat, size_t lat_len);
 
 /* Connection cache functions */
 static void redis_conn_cache_init(void);
@@ -5338,6 +5341,8 @@ redisExecForeignInsert(EState *estate,
 											(const char **) &long_data, &long_len);
 					}
 
+					redis_check_geo_coords(long_data, long_len, lat_data, lat_len);
+
 					/* GEOADD key longitude latitude member */
 					argv[0] = "GEOADD";
 					argvlen[0] = 6;
@@ -5359,10 +5364,14 @@ redisExecForeignInsert(EState *estate,
 						 ));
 		}
 
-		/* Get keyval for error message only if needed */
+		/*
+		 * Get keyval for error message only if needed. In a singleton-key
+		 * table it is a member, field or element of the key, not a key.
+		 */
 		keyval = OutputFunctionCall(&fmstate->p_flinfo[0], key);
 		check_reply(sreply, context, RTYPE(REDIS_REPLY_INTEGER) | RTYPE(REDIS_REPLY_STATUS), ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"cannot insert value for key %s", keyval);
+					"cannot insert %s",
+					psprintf("%s into key %s", keyval, fmstate->singleton_key));
 		freeReplyObject(sreply);
 	}
 	else /* if not a singleton key table */
@@ -5970,6 +5979,54 @@ redis_parse_ewkt_point(const char *text,
 	*lat = palloc(64);
 	snprintf(*lat, 64, "%.17g", latdbl);
 	*lat_len = strlen(*lat);
+}
+
+/*
+ * Redis's own limits for GEOADD, inclusive. Latitudes stop short of the
+ * poles because Redis stores positions in the Web Mercator projection.
+ */
+#define REDIS_GEO_LONG_MAX	180.0
+#define REDIS_GEO_LAT_MAX	85.05112878
+
+/*
+ * redis_check_geo_coords
+ *		Refuse coordinates GEOADD would reject, before sending them, so the
+ *		error says what is wrong in PostgreSQL's terms. Redis rejects NaN only
+ *		as "not a valid float", and an out-of-range or infinite value as an
+ *		invalid pair that does not say which one or what the limits are. Text
+ *		that does not parse as a number is left for Redis to reject.
+ */
+static void
+redis_check_geo_coords(const char *lon, size_t lon_len,
+					   const char *lat, size_t lat_len)
+{
+	char	   *lonstr = pnstrdup(lon, lon_len);
+	char	   *latstr = pnstrdup(lat, lat_len);
+	char	   *lonend;
+	char	   *latend;
+	double		londbl = strtod(lonstr, &lonend);
+	double		latdbl = strtod(latstr, &latend);
+	bool		lonok = lonend != lonstr && *lonend == '\0';
+	bool		latok = latend != latstr && *latend == '\0';
+
+	if ((lonok && isnan(londbl)) || (latok && isnan(latdbl)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("cannot store NaN coordinates in a Redis geo table")));
+	if (latok && (latdbl < -REDIS_GEO_LAT_MAX || latdbl > REDIS_GEO_LAT_MAX))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("latitude %s is out of range for a Redis geo table",
+						latstr),
+				 errdetail("Redis accepts latitudes from -85.05112878 to 85.05112878.")));
+	if (lonok && (londbl < -REDIS_GEO_LONG_MAX || londbl > REDIS_GEO_LONG_MAX))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("longitude %s is out of range for a Redis geo table",
+						lonstr),
+				 errdetail("Redis accepts longitudes from -180 to 180.")));
+	pfree(lonstr);
+	pfree(latstr);
 }
 
 
@@ -6674,6 +6731,9 @@ redisExecForeignUpdate(EState *estate,
 						 * duplicate check above.
 						 */
 
+						redis_check_geo_coords(newlong, newlong_len,
+											   newlat, newlat_len);
+
 						/* GEOADD key longitude latitude member */
 						argv[0] = "GEOADD";
 						argvlen[0] = 6;
@@ -6814,6 +6874,8 @@ redisExecForeignUpdate(EState *estate,
 											  key_data, key_len, keyval,
 											  &newlat, &newlat_len,
 											  &newlong, &newlong_len);
+
+				redis_check_geo_coords(newlong, newlong_len, newlat, newlat_len);
 
 				/* GEOADD key longitude latitude member (overwrites in place) */
 				argv[0] = "GEOADD";

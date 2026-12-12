@@ -50,7 +50,7 @@ update db15_w_1key_geo set value = 'Catania2', lat = 42 where value = 'Catania';
 select value, round(lat::numeric, 4) as lat, round(long::numeric, 4) as long
 from db15_w_1key_geo order by value;
 
--- a rename whose coordinates Redis rejects must leave the old member alone
+-- a rename to coordinates that are refused must leave the old member alone
 -- rather than deleting it on the way to a failed add
 update db15_w_1key_geo set value = 'Catania3', lat = 99 where value = 'Catania2';
 
@@ -66,7 +66,36 @@ from db15_w_1key_geo order by value;
 insert into db15_w_1key_geo (value, lat, long) values ('NullLat', NULL, 5);
 insert into db15_w_1key_geo (value, lat, long) values ('NullLong', 5, NULL);
 
+-- NaN coordinates are rejected like NULL ones, before reaching Redis (#108)
+insert into db15_w_1key_geo (value, lat, long) values ('Pole', 90.0, 'NaN');
+insert into db15_w_1key_geo (value, lat, long) values ('Nowhere', 'NaN', 'NaN');
+insert into db15_w_1key_geo (value, lat, long) values ('Eq', 'NaN', 0.0);
+
+-- so are coordinates outside the range Redis accepts, infinities included;
+-- the error names the coordinate and the limits
+insert into db15_w_1key_geo (value, lat, long) values ('Inf', 'Infinity', 0);
+insert into db15_w_1key_geo (value, lat, long) values ('MinusInf', 0, '-Infinity');
+insert into db15_w_1key_geo (value, lat, long) values ('North', 85.0511288, 0);
+insert into db15_w_1key_geo (value, lat, long) values ('South', -90, 0);
+insert into db15_w_1key_geo (value, lat, long) values ('East', 0, 180.000001);
+insert into db15_w_1key_geo (value, lat, long) values ('West', 0, -181);
+
+-- the limits themselves are accepted. NE stays just inside the maximum: a
+-- member exactly on it is stored, but the scan does not see it yet
+insert into db15_w_1key_geo (value, lat, long) values ('NE', 85.0511, 179.9999);
+insert into db15_w_1key_geo (value, lat, long) values ('SW', -85.05112878, -180);
+
+-- an update is checked too, in place and with a rename, and changes nothing
+update db15_w_1key_geo set long = 'NaN' where value = 'NE';
+update db15_w_1key_geo set lat = -90 where value = 'NE';
+update db15_w_1key_geo set value = 'NE2', lat = 'NaN' where value = 'NE';
+update db15_w_1key_geo set value = 'SW2', long = 200 where value = 'SW';
+
+select value, round(lat::numeric, 4) as lat, round(long::numeric, 4) as long
+from db15_w_1key_geo order by value;
+
 delete from db15_w_1key_geo;
+
 
 -- geo tables require singleton_key
 create foreign table db15_geo_no_singleton(key text, lat double precision, long double precision)
@@ -114,6 +143,14 @@ insert into db15_w_1key_geo_ewkt (value, point) values ('Bad', 'not a point');
 
 -- a NULL point is rejected (regression: previously a NULL-pointer crash)
 insert into db15_w_1key_geo_ewkt (value, point) values ('Null', NULL);
+
+-- NaN and out-of-range points are rejected as for latitude/longitude (#108)
+insert into db15_w_1key_geo_ewkt (value, point) values ('Pole', 'SRID=4326;POINT(NaN 90.0)');
+insert into db15_w_1key_geo_ewkt (value, point) values ('Nowhere', 'SRID=4326;POINT(NaN NaN)');
+insert into db15_w_1key_geo_ewkt (value, point) values ('Eq', 'SRID=4326;POINT(NaN 0.0)');
+insert into db15_w_1key_geo_ewkt (value, point) values ('NorthPole', 'SRID=4326;POINT(0 90)');
+insert into db15_w_1key_geo_ewkt (value, point) values ('Antimeridian', 'POINT(180.5 0)');
+update db15_w_1key_geo_ewkt set point = 'POINT(0 NaN)' where value = 'Catania';
 
 delete from db15_w_1key_geo_ewkt where value = 'Messina';
 

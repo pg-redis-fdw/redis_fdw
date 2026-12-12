@@ -105,10 +105,11 @@ from db15_w_1key_geo order by value;
  Palermo2 | 40.0000 | 13.3614
 (2 rows)
 
--- a rename whose coordinates Redis rejects must leave the old member alone
+-- a rename to coordinates that are refused must leave the old member alone
 -- rather than deleting it on the way to a failed add
 update db15_w_1key_geo set value = 'Catania3', lat = 99 where value = 'Catania2';
-ERROR:  setting element Catania3: ERR invalid longitude,latitude pair 14.000002,99.000000
+ERROR:  latitude 99 is out of range for a Redis geo table
+DETAIL:  Redis accepts latitudes from -85.05112878 to 85.05112878.
 select value, round(lat::numeric, 4) as lat, round(long::numeric, 4) as long
 from db15_w_1key_geo order by value;
   value   |   lat   |  long   
@@ -130,6 +131,57 @@ insert into db15_w_1key_geo (value, lat, long) values ('NullLat', NULL, 5);
 ERROR:  cannot insert NULL coordinates into a Redis geo table
 insert into db15_w_1key_geo (value, lat, long) values ('NullLong', 5, NULL);
 ERROR:  cannot insert NULL coordinates into a Redis geo table
+-- NaN coordinates are rejected like NULL ones, before reaching Redis (#108)
+insert into db15_w_1key_geo (value, lat, long) values ('Pole', 90.0, 'NaN');
+ERROR:  cannot store NaN coordinates in a Redis geo table
+insert into db15_w_1key_geo (value, lat, long) values ('Nowhere', 'NaN', 'NaN');
+ERROR:  cannot store NaN coordinates in a Redis geo table
+insert into db15_w_1key_geo (value, lat, long) values ('Eq', 'NaN', 0.0);
+ERROR:  cannot store NaN coordinates in a Redis geo table
+-- so are coordinates outside the range Redis accepts, infinities included;
+-- the error names the coordinate and the limits
+insert into db15_w_1key_geo (value, lat, long) values ('Inf', 'Infinity', 0);
+ERROR:  latitude Infinity is out of range for a Redis geo table
+DETAIL:  Redis accepts latitudes from -85.05112878 to 85.05112878.
+insert into db15_w_1key_geo (value, lat, long) values ('MinusInf', 0, '-Infinity');
+ERROR:  longitude -Infinity is out of range for a Redis geo table
+DETAIL:  Redis accepts longitudes from -180 to 180.
+insert into db15_w_1key_geo (value, lat, long) values ('North', 85.0511288, 0);
+ERROR:  latitude 85.0511288 is out of range for a Redis geo table
+DETAIL:  Redis accepts latitudes from -85.05112878 to 85.05112878.
+insert into db15_w_1key_geo (value, lat, long) values ('South', -90, 0);
+ERROR:  latitude -90 is out of range for a Redis geo table
+DETAIL:  Redis accepts latitudes from -85.05112878 to 85.05112878.
+insert into db15_w_1key_geo (value, lat, long) values ('East', 0, 180.000001);
+ERROR:  longitude 180.000001 is out of range for a Redis geo table
+DETAIL:  Redis accepts longitudes from -180 to 180.
+insert into db15_w_1key_geo (value, lat, long) values ('West', 0, -181);
+ERROR:  longitude -181 is out of range for a Redis geo table
+DETAIL:  Redis accepts longitudes from -180 to 180.
+-- the limits themselves are accepted. NE stays just inside the maximum: a
+-- member exactly on it is stored, but the scan does not see it yet
+insert into db15_w_1key_geo (value, lat, long) values ('NE', 85.0511, 179.9999);
+insert into db15_w_1key_geo (value, lat, long) values ('SW', -85.05112878, -180);
+-- an update is checked too, in place and with a rename, and changes nothing
+update db15_w_1key_geo set long = 'NaN' where value = 'NE';
+ERROR:  cannot store NaN coordinates in a Redis geo table
+update db15_w_1key_geo set lat = -90 where value = 'NE';
+ERROR:  latitude -90 is out of range for a Redis geo table
+DETAIL:  Redis accepts latitudes from -85.05112878 to 85.05112878.
+update db15_w_1key_geo set value = 'NE2', lat = 'NaN' where value = 'NE';
+ERROR:  cannot store NaN coordinates in a Redis geo table
+update db15_w_1key_geo set value = 'SW2', long = 200 where value = 'SW';
+ERROR:  longitude 200 is out of range for a Redis geo table
+DETAIL:  Redis accepts longitudes from -180 to 180.
+select value, round(lat::numeric, 4) as lat, round(long::numeric, 4) as long
+from db15_w_1key_geo order by value;
+  value   |   lat    |   long    
+----------+----------+-----------
+ Catania2 |  42.0000 |   14.0000
+ NE       |  85.0511 |  179.9999
+ SW       | -85.0511 | -180.0000
+(3 rows)
+
 delete from db15_w_1key_geo;
 -- geo tables require singleton_key
 create foreign table db15_geo_no_singleton(key text, lat double precision, long double precision)
@@ -186,6 +238,21 @@ ERROR:  invalid geo point value: "not a point"
 -- a NULL point is rejected (regression: previously a NULL-pointer crash)
 insert into db15_w_1key_geo_ewkt (value, point) values ('Null', NULL);
 ERROR:  cannot insert NULL value into a Redis table
+-- NaN and out-of-range points are rejected as for latitude/longitude (#108)
+insert into db15_w_1key_geo_ewkt (value, point) values ('Pole', 'SRID=4326;POINT(NaN 90.0)');
+ERROR:  cannot store NaN coordinates in a Redis geo table
+insert into db15_w_1key_geo_ewkt (value, point) values ('Nowhere', 'SRID=4326;POINT(NaN NaN)');
+ERROR:  cannot store NaN coordinates in a Redis geo table
+insert into db15_w_1key_geo_ewkt (value, point) values ('Eq', 'SRID=4326;POINT(NaN 0.0)');
+ERROR:  cannot store NaN coordinates in a Redis geo table
+insert into db15_w_1key_geo_ewkt (value, point) values ('NorthPole', 'SRID=4326;POINT(0 90)');
+ERROR:  latitude 90 is out of range for a Redis geo table
+DETAIL:  Redis accepts latitudes from -85.05112878 to 85.05112878.
+insert into db15_w_1key_geo_ewkt (value, point) values ('Antimeridian', 'POINT(180.5 0)');
+ERROR:  longitude 180.5 is out of range for a Redis geo table
+DETAIL:  Redis accepts longitudes from -180 to 180.
+update db15_w_1key_geo_ewkt set point = 'POINT(0 NaN)' where value = 'Catania';
+ERROR:  cannot store NaN coordinates in a Redis geo table
 delete from db15_w_1key_geo_ewkt where value = 'Messina';
 -- update the whole point at once (partial-coordinate update, as with plain
 -- geo, isn't meaningful here since there's only one point column)

@@ -194,7 +194,6 @@ select count(*) from db15;
 -- whichever SCAN batch it had ended on, and a pushed-down key lookup had
 -- already marked its single row consumed. The second and later passes
 -- therefore returned one trailing batch, or nothing at all, with no error.
--- Issue #71.
 --
 -- Here rather than with the per-type modules because this module owns rescan
 -- and plan-shape behaviour -- and after the 60k cleanup above rather than
@@ -206,9 +205,9 @@ select count(*) from db15;
 --
 -- rsc_h is a hash, deliberately seeded under the key prefix of a *scalar*
 -- table. A differently-typed key answers WRONGTYPE and has to be skipped --
--- but skipping it must not end the scan early, which was issue #78 (fixed in
--- 683c3c4); this incidental fixture, carried over from the PR for #71, is what
--- exposed it. So the count below reads 2500 rather than 2501 only because the
+-- but skipping it must not end the scan early, which it once did; this
+-- incidental fixture, carried over from the rescan tests, is what exposed
+-- it. So the count below reads 2500 rather than 2501 only because the
 -- hash is skipped, and reads 2500 rather than some fraction only because
 -- skipping it does not truncate the scan. It is live coverage of both, not
 -- noise: leave it in place.
@@ -242,7 +241,7 @@ drop foreign table db15_rsc;
 -- A pushed-down key that is not a Const has to survive a rescan too, and that
 -- combination is what neither of the two changes it needs was tested against.
 -- The rescan tests above push down a Const; the pushdown of an expression
--- (issue #67) is evaluated once, when the scan starts, and its own tests
+-- is evaluated once, when the scan starts, and its own tests
 -- execute such a scan only once per executor run. Put together, the scan has to
 -- re-issue that same single-key lookup on every rescan -- which is exactly what
 -- redis_start_scan() above makes it do, and the reason this test can only be
@@ -344,7 +343,7 @@ drop foreign table db15_pd;
 
 \! redis-cli -n 15 eval "local n=0 for _,k in ipairs(redis.call('keys','pd_*')) do redis.call('del',k) n=n+1 end return n" 0
 
--- dedup (#80). SCAN and SSCAN promise only that a key is listed at least
+-- dedup. SCAN and SSCAN promise only that a key is listed at least
 -- once: while the server's hash table resizes mid-scan, a key can come back
 -- twice, and without dedup each occurrence is a row. That race can't be
 -- produced on demand, so the hidden redis_fdw.test_repeat_scan setting makes

@@ -433,8 +433,8 @@ drop foreign table db15_ssc;
 
 -- Nothing requires either of those two columns to be text, so both reach the
 -- same heap_form_tuple branch the key does and were built the same type-blind
--- way: CStringGetTextDatum() whatever the declared type, which is issue #65's
--- pointer-as-value one and two columns over. What arrives at a scalar members
+-- way: CStringGetTextDatum() whatever the declared type, the key column's
+-- pointer-as-value bug one and two columns over. What arrives at a scalar members
 -- or scores column is a PostgreSQL array literal, never a bare number, so the
 -- only right answer for a numeric or integer one is for that type's input
 -- function to refuse it -- which is already what the two-column form of the

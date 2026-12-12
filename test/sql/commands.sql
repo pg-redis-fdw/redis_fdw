@@ -12,7 +12,6 @@
 -- which happened -- both give the same rows -- so the only witness available
 -- from SQL is Redis's own command counters: a pushed-down lookup issues the
 -- command that reads one key's value, while a fall-through issues SCAN.
--- Issue #67.
 --
 -- Assert the ABSENCE of SCAN, and never a count of anything else. INFO
 -- commandstats is server-wide, not per-backend, so any other client talking to
@@ -172,7 +171,6 @@ drop foreign table db15_fl;
 
 -- The window is bounded by the bytes it holds as well as by the number of
 -- keys, so a scan over large values does not hold a thousand of them at once.
--- Issue #83.
 --
 -- The ramp above counts keys and ignores their size. 1,024 keys is nothing
 -- for scalar values of a few bytes and gigabytes for collections of a few MB,
@@ -365,7 +363,6 @@ delete from db15_ping;
 drop foreign table db15_ping;
 
 -- A key lookup under a NONDETERMINISTIC collation must not be pushed down.
--- Issue #82.
 --
 -- The pushdown sends the comparison value to Redis as a byte-exact key, but
 -- text equality under a nondeterministic collation is not byte-exact: two

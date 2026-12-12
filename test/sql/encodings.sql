@@ -1,5 +1,6 @@
 -- Encoding conversion (issue #102). Text in Redis is UTF-8, and redis_fdw
--- converts it to and from the database encoding unless convert_utf8 is off.
+-- converts it to and from the database encoding unless use_database_encoding
+-- is on.
 -- The cases need a non-UTF-8 database, so the module creates its own, and
 -- sets the client encoding to UTF8 after every \connect: this file is UTF-8,
 -- and psql would otherwise default to the database encoding and misread it.
@@ -32,7 +33,7 @@ create foreign table enc_l(key text, value text[]) server enc
 create foreign table enc_lt(key text, value text) server enc
        options (database '15', tabletype 'list', tablekeyprefix 'enc_l');
 create foreign table enc_raw(key text, value text) server enc
-       options (database '15', tablekeyprefix 'enc_', convert_utf8 'false');
+       options (database '15', tablekeyprefix 'enc_', use_database_encoding 'true');
 
 \! redis-cli -n 15 set enc_e 'é' > /dev/null
 \! redis-cli -n 15 set enc_euro '€' > /dev/null
@@ -48,7 +49,7 @@ select * from enc_l where key = 'enc_l1';
 select * from enc_lt where key = 'enc_l1';
 -- bytea is never converted
 select * from enc_b where key = 'enc_e';
--- convert_utf8 off: the bytes pass through, read as LATIN1
+-- use_database_encoding on: the bytes pass through, read as LATIN1
 select * from enc_raw where key = 'enc_e';
 
 create foreign table enc_h(key text, value text[]) server enc
@@ -72,18 +73,18 @@ insert into enc_pfx values ('enc_cle_c', 'z');
 insert into enc_h values ('enc_h1', '{fé,và}');
 \! redis-cli -n 15 --no-raw hgetall enc_h1
 select * from enc_h where key = 'enc_h1';
--- convert_utf8 off writes the database's own bytes
+-- use_database_encoding on writes the database's own bytes
 insert into enc_raw values ('enc_rawins', 'é');
 \! redis-cli -n 15 --no-raw get enc_rawins
 -- the table's setting wins over the server's, either way
-alter server enc options (add convert_utf8 'false');
-alter foreign table enc_s options (add convert_utf8 'true');
+alter server enc options (add use_database_encoding 'true');
+alter foreign table enc_s options (add use_database_encoding 'false');
 select * from enc_s where key = 'enc_e';
 select * from enc_b where key = 'enc_e';
 select * from enc_raw where key = 'enc_e';
-alter foreign table enc_s options (drop convert_utf8);
+alter foreign table enc_s options (drop use_database_encoding);
 select * from enc_s where key = 'enc_e';
-alter server enc options (drop convert_utf8);
+alter server enc options (drop use_database_encoding);
 -- a message quoting a non-ASCII key escapes it, rather than raise again
 insert into enc_s values ('enc_clé', 'w');
 -- and so does one raised when Redis refuses a write: here the key set is a
@@ -121,10 +122,10 @@ drop database regress_redis_enc_latin1;
 \! redis-cli < test/redis_utf8_del > /dev/null
 
 -- ================
--- EUC_JIS_2004, EUC_TW and MULE_INTERNAL refuse conversion: PostgreSQL converts some UTF-8
+-- EUC_JIS_2004 and EUC_TW refuse conversion: PostgreSQL converts some UTF-8
 -- characters (C1 controls; CNS planes 3-7) into sequences these encodings
 -- themselves reject, which would put invalid text in the database. With
--- convert_utf8 off, the bytes pass through as before.
+-- use_database_encoding on, the bytes pass through as before.
 -- ================
 \! redis-cli -n 15 set enc_ascii plain > /dev/null
 drop database if exists regress_redis_enc_euc_tw;
@@ -137,7 +138,7 @@ create user mapping for public server enc;
 create foreign table enc_t(key text, value text) server enc
        options (database '15', tablekeyprefix 'enc_');
 select * from enc_t where key = 'enc_ascii';
-alter foreign table enc_t options (add convert_utf8 'false');
+alter foreign table enc_t options (add use_database_encoding 'true');
 select * from enc_t where key = 'enc_ascii';
 \connect :"regress_db"
 drop database regress_redis_enc_euc_tw;
@@ -151,25 +152,10 @@ create user mapping for public server enc;
 create foreign table enc_t(key text, value text) server enc
        options (database '15', tablekeyprefix 'enc_');
 select * from enc_t where key = 'enc_ascii';
-alter foreign table enc_t options (add convert_utf8 'false');
+alter foreign table enc_t options (add use_database_encoding 'true');
 select * from enc_t where key = 'enc_ascii';
 \connect :"regress_db"
 drop database regress_redis_enc_euc_jis_2004;
--- MULE_INTERNAL has no UTF-8 conversion at all
-drop database if exists regress_redis_enc_mule;
-create database regress_redis_enc_mule encoding 'MULE_INTERNAL' locale 'C' template template0;
-\connect regress_redis_enc_mule
-\encoding UTF8
-create extension redis_fdw;
-create server enc foreign data wrapper redis_fdw;
-create user mapping for public server enc;
-create foreign table enc_t(key text, value text) server enc
-       options (database '15', tablekeyprefix 'enc_');
-select * from enc_t where key = 'enc_ascii';
-alter foreign table enc_t options (add convert_utf8 'false');
-select * from enc_t where key = 'enc_ascii';
-\connect :"regress_db"
-drop database regress_redis_enc_mule;
 \! redis-cli -n 15 del enc_ascii > /dev/null
 
 \i test/common/epilogue.sql

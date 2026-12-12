@@ -170,9 +170,12 @@ static struct RedisFdwOption valid_options[] =
 	{"dedup", ForeignServerRelationId},
 	{"dedup", ForeignTableRelationId},
 
-	/* convert text between UTF-8 and the database encoding; table wins */
-	{"convert_utf8", ForeignServerRelationId},
-	{"convert_utf8", ForeignTableRelationId},
+	/*
+	 * Redis text is already in the database encoding, so pass it through
+	 * unconverted (the default is to convert to and from UTF-8); table wins
+	 */
+	{"use_database_encoding", ForeignServerRelationId},
+	{"use_database_encoding", ForeignTableRelationId},
 
 	/* Sentinel */
 	{NULL, InvalidOid}
@@ -216,7 +219,8 @@ typedef struct redisTableOptions
 								 * precision) lat/long */
 	int			batch_size;		/* rows per batched INSERT, 1 = no batching */
 	int			dedup;			/* dedup option: -1 unset, 0 off, 1 on */
-	int			convert_utf8;	/* -1 unset (then 1), 0 off, 1 on */
+	int			convert_utf8;	/* -1 unset (then 1), 0 off, 1 on; the
+								 * inverse of use_database_encoding */
 } redisTableOptions;
 
 typedef struct
@@ -1719,7 +1723,7 @@ redis_fdw_validator(PG_FUNCTION_ARGS)
 						 errmsg("\"dedup\" must be a Boolean value: %s", val)));
 		}
 
-		if (strcmp(def->defname, "convert_utf8") == 0)
+		if (strcmp(def->defname, "use_database_encoding") == 0)
 		{
 			char	   *val = defGetString(def);
 			bool		b;
@@ -1727,7 +1731,7 @@ redis_fdw_validator(PG_FUNCTION_ARGS)
 			if (!parse_bool(val, &b))
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						 errmsg("\"convert_utf8\" must be a Boolean value: %s",
+						 errmsg("\"use_database_encoding\" must be a Boolean value: %s",
 								val)));
 		}
 
@@ -2006,13 +2010,13 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 			table_options->dedup = b ? 1 : 0;
 		}
 
-		if (strcmp(def->defname, "convert_utf8") == 0 &&
+		if (strcmp(def->defname, "use_database_encoding") == 0 &&
 			table_options->convert_utf8 == -1)
 		{
-			bool		b = true;
+			bool		b = false;
 
 			(void) parse_bool(defGetString(def), &b);
-			table_options->convert_utf8 = b ? 1 : 0;
+			table_options->convert_utf8 = b ? 0 : 1;
 		}
 
 		if (strcmp(def->defname, "tabletype") == 0)
@@ -2052,7 +2056,8 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 
 	/*
 	 * Refuse conversion where it cannot be done right. PostgreSQL has no
-	 * conversion between UTF-8 and MULE_INTERNAL at all. And it converts
+	 * conversion between UTF-8 and MULE_INTERNAL at all (which PostgreSQL 19
+	 * removed). And it converts
 	 * some UTF-8 characters into byte sequences that EUC_JIS_2004 (the C1
 	 * controls) and EUC_TW (CNS planes 3 to 7) do not accept themselves;
 	 * pg_any_to_server() does not check what a conversion produced, so such
@@ -2061,17 +2066,21 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 	if (table_options->convert_utf8)
 	{
 		int			enc = GetDatabaseEncoding();
+		bool		no_conversion = false;
 
-		if (enc == PG_MULE_INTERNAL || enc == PG_EUC_JIS_2004 ||
-			enc == PG_EUC_TW)
+#if PG_VERSION_NUM < 190000
+		no_conversion = (enc == PG_MULE_INTERNAL);
+#endif
+
+		if (no_conversion || enc == PG_EUC_JIS_2004 || enc == PG_EUC_TW)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("convert_utf8 is not supported in a database with encoding \"%s\"",
+					 errmsg("UTF-8 conversion is not supported in a database with encoding \"%s\"",
 							GetDatabaseEncodingName()),
-					 enc == PG_MULE_INTERNAL ?
+					 no_conversion ?
 					 errdetail("PostgreSQL has no conversion between UTF-8 and this encoding.") :
 					 errdetail("PostgreSQL converts some UTF-8 characters into byte sequences this encoding does not accept."),
-					 errhint("Set convert_utf8 to false on the server or the table to pass bytes through unchanged.")));
+					 errhint("Set use_database_encoding to true on the server or the table to pass bytes through unchanged.")));
 	}
 
 	/*
@@ -3861,7 +3870,7 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 	if (found)
 	{
 		/*
-		 * Convert (or, with convert_utf8 off, check the encoding of) every
+		 * Convert (or, with use_database_encoding on, check the encoding of) every
 		 * string bound for a text-like column. An array value column has
 		 * been converted element by element in process_redis_array. An
 		 * array literal built for a text column by redis_array_to_text is
@@ -4165,7 +4174,7 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 	if (found)
 	{
 		/*
-		 * Convert (or, with convert_utf8 off, check the encoding of) every
+		 * Convert (or, with use_database_encoding on, check the encoding of) every
 		 * string bound for a text-like column:
 		 * key fills column 0 and data column 1. A geo table's coordinates
 		 * are numbers formatted by Redis.

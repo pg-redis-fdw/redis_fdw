@@ -154,11 +154,13 @@ Usage
   default for every foreign table on this server that does not set its own.
   See the `dedup` table option below.
 
-- **convert_utf8** as *boolean*, optional, default `true`
+- **use_database_encoding** as *boolean*, optional, default `false`
 
-  Take text in Redis to be UTF-8, and convert it to and from the database
-  encoding. Supplies the default for every foreign table on this server that
-  does not set its own. See [Character set handling](#character-set-handling).
+  Take text in Redis to be in the database encoding already, and pass it
+  through unconverted. By default it is taken to be UTF-8, and converted to and
+  from the database encoding. Supplies the default for every foreign table on
+  this server that does not set its own. See
+  [Character set handling](#character-set-handling).
 
 ## CREATE USER MAPPING options
 
@@ -276,11 +278,12 @@ don't use a single object.
   it is accepted and has no effect. The cost is memory for the length of the
   scan: roughly the total size of the keys listed, plus some overhead per key.
 
-- **convert_utf8** as *boolean*, optional, default `true`
+- **use_database_encoding** as *boolean*, optional, default `false`
 
-  Take text in this table's keys and values to be UTF-8, and convert it to
-  and from the database encoding. `false` passes the bytes through as they
-  are. Overrides the server's `convert_utf8` if both are set. See
+  Take text in this table's keys and values to be in the database encoding
+  already, and pass the bytes through as they are. By default it is taken to
+  be UTF-8, and converted to and from the database encoding. Overrides the
+  server's `use_database_encoding` if both are set. See
   [Character set handling](#character-set-handling).
 
 You can only have one of `tablekeyset` and `tablekeyprefix`, and if you use
@@ -568,7 +571,8 @@ covers keys, values, array elements and hash fields, and the
 - Conversion is refused in `EUC_JIS_2004` and `EUC_TW` databases, where
   PostgreSQL converts some UTF-8 characters into byte sequences those
   encodings do not accept, and in `MULE_INTERNAL` databases, which PostgreSQL
-  cannot convert to UTF-8 at all. Set `convert_utf8` to `false` there.
+  cannot convert to UTF-8 at all (PostgreSQL 19 removed `MULE_INTERNAL`). Set
+  `use_database_encoding` to `true` there.
 - In an `EUC_JP` database, one character does not survive the trip: U+00A6
   `¦` in Redis reads as U+FFE4 `￤`, so writing the value back, or deleting or
   updating a row whose key holds it, uses the other character. Also, 23
@@ -579,15 +583,15 @@ covers keys, values, array elements and hash fields, and the
 - In a non-UTF-8 database, an error message that quotes a non-ASCII key shows
   its bytes as `\xNN`.
 
-Setting `convert_utf8` to `false`, on the server or on a table (the table's
-setting wins), turns conversion off: bytes pass through unchanged, and text
+Setting `use_database_encoding` to `true`, on the server or on a table (the
+table's setting wins), turns conversion off: bytes pass through unchanged, and text
 is only checked to be valid in the database encoding, as in earlier releases.
 
 **Upgrading a non-UTF-8 database:** non-ASCII text that earlier releases
 wrote through `redis_fdw` is in the database's own encoding, not UTF-8. With
 conversion on, reading it raises errors and lookups on non-ASCII keys stop
-matching. The data in Redis is unchanged; set `convert_utf8 'false'` on the
-server to keep the old behaviour.
+matching. The data in Redis is unchanged; set `use_database_encoding 'true'`
+on the server to keep the old behaviour.
 
 Examples
 --------

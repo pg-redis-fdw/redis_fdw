@@ -80,9 +80,8 @@ insert into db15_w_1key_geo (value, lat, long) values ('South', -90, 0);
 insert into db15_w_1key_geo (value, lat, long) values ('East', 0, 180.000001);
 insert into db15_w_1key_geo (value, lat, long) values ('West', 0, -181);
 
--- the limits themselves are accepted. NE stays just inside the maximum: a
--- member exactly on it is stored, but the scan does not see it yet
-insert into db15_w_1key_geo (value, lat, long) values ('NE', 85.0511, 179.9999);
+-- the limits themselves are accepted
+insert into db15_w_1key_geo (value, lat, long) values ('NE', 85.05112878, 180);
 insert into db15_w_1key_geo (value, lat, long) values ('SW', -85.05112878, -180);
 
 -- an update is checked too, in place and with a rename, and changes nothing
@@ -96,6 +95,24 @@ from db15_w_1key_geo order by value;
 
 delete from db15_w_1key_geo;
 
+-- members exactly on the limits Redis accepts are seen like any other,
+-- whether written through the table or by another client: a scan lists the
+-- members rather than searching an area, which misses the maximum edges
+insert into db15_w_1key_geo (value, lat, long) values ('NE', 85.05112878, 180);
+insert into db15_w_1key_geo (value, lat, long) values ('SW', -85.05112878, -180);
+\! redis-cli -n 15 geoadd w_1key_geo 180 0 E 0 85.05112878 N -180 85.05112878 NW > /dev/null
+
+select value, round(lat::numeric, 4) as lat, round(long::numeric, 4) as long
+from db15_w_1key_geo order by value;
+
+update db15_w_1key_geo set lat = 0 where value = 'NE';
+update db15_w_1key_geo set value = 'N2' where value = 'N';
+delete from db15_w_1key_geo where value = 'NW';
+
+select value, round(lat::numeric, 4) as lat, round(long::numeric, 4) as long
+from db15_w_1key_geo order by value;
+
+delete from db15_w_1key_geo;
 
 -- geo tables require singleton_key
 create foreign table db15_geo_no_singleton(key text, lat double precision, long double precision)

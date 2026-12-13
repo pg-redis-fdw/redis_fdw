@@ -109,7 +109,7 @@ select * from db15_w_1key_hash;
 -- and nothing else: a pushed-down field lookup had already marked its single
 -- row consumed, so the second and later passes of the first correlated
 -- subquery below -- which rescans the foreign scan once per outer row --
--- returned NULL. Issue #71. The cursor-scan and pushed-down-key forms of the
+-- returned NULL. The cursor-scan and pushed-down-key forms of the
 -- same bug live in joins_and_cursors.sql.
 --
 -- The full scan of the same table is the control: it walks the whole HGETALL
@@ -276,11 +276,11 @@ drop foreign table db15_ins_hash;
 -- function on every scan path, including the heap_form_tuple one an array
 -- value column takes. That path built column 0 with CStringGetTextDatum()
 -- whatever the column's declared type, so an integer key column read the text
--- datum's pointer as its value: issue #65 saw 569145120 on one run and
+-- datum's pointer as its value, such as 569145120 on one run and
 -- 2103024504 on the next. The number is an address and so varies per run,
 -- which is why nothing below names one. Each key is stored as its own value
 -- instead, so the assertion is that the two agree, and a failure prints
--- whatever pointer turned up. A hash table is the shape the issue reported.
+-- whatever pointer turned up. A hash table is the shape it was first seen in.
 
 \! redis-cli -n 15 hset 10001 k 10001 > /dev/null
 \! redis-cli -n 15 hset 10002 k 10002 > /dev/null

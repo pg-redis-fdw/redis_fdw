@@ -144,7 +144,7 @@ commit;
 -- by a NAT or firewall that dropped the connection silently - passes it, and
 -- the first command on the connection then meets the dead socket. That
 -- command is resent once on a new connection, as a PING used to make
--- invisible (issue #96). skip_connection_check makes every close look like
+-- invisible. skip_connection_check makes every close look like
 -- that, so the test does not depend on winning a race.
 --
 -- One case per kind of first command: a scan, whose first command is sent
@@ -347,7 +347,7 @@ drop server acllongbad cascade;
 \! redis-cli ACL DELUSER fdwlong > /dev/null
 
 -- A value command the server refuses must raise, not read as an empty table.
--- This is issue #84, and the ACL user above is what makes it testable: the
+-- The ACL user above is what makes this testable: the
 -- same user, re-provisioned with SCAN permitted and GET denied, finds every
 -- key and can read no value. Each refused reply used to be skipped like the
 -- nil of a key deleted under the scan, so the table read as empty -- no error,

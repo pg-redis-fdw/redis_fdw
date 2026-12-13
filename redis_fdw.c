@@ -1482,7 +1482,7 @@ redis_append_argv(redisContext *context, int argc, const char **argv,
  *		reached this host yet - delayed, or never sent, as when a NAT or
  *		firewall drops an idle connection silently. The first command then
  *		meets a dead socket. The PING this replaced made that invisible, by
- *		failing in its place and reconnecting (issue #96). So, until a reply
+ *		failing in its place and reconnecting. So, until a reply
  *		has been read from it, the connection keeps every command appended to
  *		it, and if that first read fails, it is reopened in place, by
  *		redisReconnect, and the commands are sent again.
@@ -2705,7 +2705,7 @@ redis_append_value_command(RedisFdwExecutionState *festate,
  *		Everything else is a failure and belongs to redis_check_value_reply:
  *		NOPERM, LOADING, MASTERDOWN, BUSY, CLUSTERDOWN and whatever Redis adds
  *		next. Skipping those reported the whole table as empty - no error, no
- *		warning - which was issue #84.
+ *		warning.
  *
  *		MATCHING THE MESSAGE IS DELIBERATE AND IS NOT A MISTAKE TO BE TIDIED
  *		AWAY. RESP2 offers no numeric error code: the first word of the message
@@ -3604,7 +3604,7 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 			 * failure and must not be reported as one. Anything else has to be
 			 * raised here rather than left to fall through the switch below as
 			 * a row that was never found: that is how a refused value command
-			 * came to end a scan silently (issue #84).
+			 * came to end a scan silently.
 			 *
 			 * This is the only classification point for a pushed-down key as
 			 * well. Its single reply makes the loop's second test false, so it

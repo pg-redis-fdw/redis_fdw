@@ -131,7 +131,7 @@ select * from db15_w_1key_scalar;
 -- every pass. redisReScanForeignScan() used to reset the row counter and
 -- nothing else, leaving the row it had already marked consumed consumed, so
 -- the second and later passes of the correlated subquery below -- which
--- rescans the foreign scan once per outer row -- returned NULL. Issue #71.
+-- rescans the foreign scan once per outer row -- returned NULL.
 -- The cursor-scan and pushed-down-key forms of the same bug live in
 -- joins_and_cursors.sql, with the rest of this suite's rescan coverage.
 \! redis-cli -n 15 set rsc_scalar v1
@@ -504,7 +504,7 @@ select * from db15_bytea_scalar_ns;
 -- became text through CStringGetTextDatum() or BuildTupleFromCStrings(),
 -- neither of which checks, so the bytes landed in a text column -- and
 -- anything that copied them into a table stored them, leaving a table no
--- pg_dump of it can restore. Issue #66.
+-- pg_dump of it can restore.
 --
 -- One key, read three ways. Through a prefixed table, where the value fills
 -- column 1 of the scan that serves tables of many keys; through a singleton

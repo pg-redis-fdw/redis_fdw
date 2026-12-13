@@ -56,6 +56,11 @@ make installcheck REGRESS=connection  # one module
 
 - PostgreSQL style: BSD braces, 4-column tabs, 78-column lines (see
   `.dir-locals.el`). Comments explain why, not what.
+- **Keep issue and PR numbers out of the code and the tests,** and redis_fdw
+  commit hashes too. A comment or a test describes the behaviour it is about
+  in its own words, so it still reads correctly once the issue is closed and
+  forgotten. The issue goes in the commit message and the PR. A PostgreSQL
+  commit cited to explain a difference between server versions is fine.
 - **Send every command on a cached connection through `redis_exec`,
   `redis_exec_argv`, `redis_append`, `redis_append_argv` and
   `redis_get_reply`,** never hiredis directly. They let the first command

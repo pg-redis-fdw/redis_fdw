@@ -202,9 +202,29 @@ exception when others then
 end
 $$;
 NOTICE:  could not add keyset element enc_ks\xc3\xa9
+-- a geo table's key and members are converted too, whoever wrote them
+create foreign table enc_geo(member text, lat double precision, long double precision)
+       server enc options (database '15', tabletype 'geo', singleton_key 'enc_géo');
+insert into enc_geo values ('Città', 41.9, 12.5);
+\! redis-cli -n 15 geoadd 'enc_géo' 2.35 48.86 'Fès' > /dev/null
+\! redis-cli -n 15 --no-raw zrange 'enc_géo' 0 -1
+1) "Citt\xc3\xa0"
+2) "F\xc3\xa8s"
+select member, round(lat::numeric, 2) as lat, round(long::numeric, 2) as long
+from enc_geo order by member;
+ member |  lat  | long  
+--------+-------+-------
+ Città  | 41.90 | 12.50
+ Fès    | 48.86 |  2.35
+(2 rows)
+
+update enc_geo set member = 'Fès2' where member = 'Fès';
+\! redis-cli -n 15 --no-raw zrange 'enc_géo' 0 -1
+1) "Citt\xc3\xa0"
+2) "F\xc3\xa8s2"
 \connect :"regress_db"
 drop database regress_redis_enc_latin1;
-\! redis-cli -n 15 del enc_e enc_euro enc_l1 enc_ins 'enc_clé' 'enc_clé_a' 'enc_clé_b' enc_h1 enc_rawins enc_ks 'enc_ksé' > /dev/null
+\! redis-cli -n 15 del enc_e enc_euro enc_l1 enc_ins 'enc_clé' 'enc_clé_a' 'enc_clé_b' enc_h1 enc_rawins enc_ks 'enc_ksé' 'enc_géo' > /dev/null
 -- ================
 -- the matrix: twenty pangrams in a handful of encodings
 -- ================

@@ -3141,7 +3141,7 @@ redis_fetch_geo_positions(RedisFdwExecutionState *festate)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 				 errmsg("unexpected reply shape from ZRANGE for key %s",
-						festate->singleton_key)));
+						redis_message_text(festate->singleton_key, festate->convert_utf8))));
 	if (members->elements == 0)
 		return;
 
@@ -3157,7 +3157,7 @@ redis_fetch_geo_positions(RedisFdwExecutionState *festate)
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 					 errmsg("unexpected reply shape from ZRANGE for key %s",
-							festate->singleton_key)));
+							redis_message_text(festate->singleton_key, festate->convert_utf8))));
 		argv[i + 2] = members->element[i]->str;
 		argvlen[i + 2] = members->element[i]->len;
 	}
@@ -3171,19 +3171,19 @@ redis_fetch_geo_positions(RedisFdwExecutionState *festate)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
 				 errmsg("failed to get positions for key %s: %s",
-						festate->singleton_key, festate->context->errstr)));
+						redis_message_text(festate->singleton_key, festate->convert_utf8), festate->context->errstr)));
 	festate->geo_positions = positions;
 	if (positions->type == REDIS_REPLY_ERROR)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
 				 errmsg("failed to get positions for key %s: %s",
-						festate->singleton_key, positions->str)));
+						redis_message_text(festate->singleton_key, festate->convert_utf8), positions->str)));
 	if (positions->type != REDIS_REPLY_ARRAY ||
 		positions->elements != members->elements)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 				 errmsg("unexpected reply shape from GEOPOS for key %s",
-						festate->singleton_key)));
+						redis_message_text(festate->singleton_key, festate->convert_utf8))));
 }
 
 /*
@@ -4504,10 +4504,10 @@ redisGetQual(Node *node, TupleDesc tupdesc, PlanState *planstate,
  *		Turn a Redis string bound for a text-like column into the database
  *		encoding.
  *
- *		Redis stores bytes, and redis_fdw takes the text in it to be UTF-8
- *		(issue #102): with convert on, the string is converted from UTF-8,
- *		which also rejects a string that is not valid UTF-8, or that holds a
- *		character the database encoding has no equivalent for. With convert
+ *		Redis stores bytes, and redis_fdw takes the text in it to be UTF-8:
+ *		with convert on, the string is converted from UTF-8, which also
+ *		rejects a string that is not valid UTF-8, or that holds a character
+ *		the database encoding has no equivalent for. With convert
  *		off, it is passed through as before, only checked to be valid in the
  *		database encoding: the text input functions, and CStringGetTextDatum,
  *		take a C string as it is, so a value that is not valid would otherwise

@@ -241,6 +241,12 @@ typedef struct RedisFdwExecutionState
 	 */
 	redisReply *reply;
 	redisReply *owned_reply;
+
+	/*
+	 * A geo table's positions: GEOPOS's reply for the members in reply, one
+	 * entry per member, in the same order. Owned like owned_reply.
+	 */
+	redisReply *geo_positions;
 	long long	row;
 	char	   *address;
 	int			port;
@@ -645,6 +651,7 @@ static void redis_geo_fill_missing_coords(redisContext *context,
 						char **lat, size_t *lat_len,
 						char **lon, size_t *lon_len);
 static char *redis_format_ewkt_point(const char *long_str, const char *lat_str);
+static void redis_fetch_geo_positions(RedisFdwExecutionState *festate);
 static void redis_parse_ewkt_point(const char *text,
 								   char **lon, size_t *lon_len,
 								   char **lat, size_t *lat_len);
@@ -2549,6 +2556,7 @@ redisBeginForeignScan(ForeignScanState *node, int eflags)
 	festate->context = context;
 	festate->reply = NULL;
 	festate->owned_reply = NULL;
+	festate->geo_positions = NULL;
 	festate->row = 0;
 	festate->address = table_options.address;
 	festate->port = table_options.port;
@@ -2937,6 +2945,11 @@ redis_scan_reset_callback(void *arg)
 		festate->owned_reply = NULL;
 		festate->reply = NULL;
 	}
+	if (festate->geo_positions)
+	{
+		freeReplyObject(festate->geo_positions);
+		festate->geo_positions = NULL;
+	}
 }
 
 /*
@@ -3015,6 +3028,70 @@ redis_prefetch_values(RedisFdwExecutionState *festate)
 }
 
 /*
+ * redis_fetch_geo_positions
+ *		Fetch, with one GEOPOS, the position of every member a geo table's
+ *		ZRANGE listed, into festate->geo_positions. Each reply is stored in
+ *		festate before it is checked, so the scan's cleanup frees it on the
+ *		error path too.
+ */
+static void
+redis_fetch_geo_positions(RedisFdwExecutionState *festate)
+{
+	redisReply *members = festate->reply;
+	redisReply *positions;
+	const char **argv;
+	size_t	   *argvlen;
+
+	if (members->type != REDIS_REPLY_ARRAY)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
+				 errmsg("unexpected reply shape from ZRANGE for key %s",
+						festate->singleton_key)));
+	if (members->elements == 0)
+		return;
+
+	argv = palloc(sizeof(char *) * (members->elements + 2));
+	argvlen = palloc(sizeof(size_t) * (members->elements + 2));
+	argv[0] = "GEOPOS";
+	argvlen[0] = 6;
+	argv[1] = festate->singleton_key;
+	argvlen[1] = strlen(festate->singleton_key);
+	for (size_t i = 0; i < members->elements; i++)
+	{
+		if (members->element[i]->type != REDIS_REPLY_STRING)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
+					 errmsg("unexpected reply shape from ZRANGE for key %s",
+							festate->singleton_key)));
+		argv[i + 2] = members->element[i]->str;
+		argvlen[i + 2] = members->element[i]->len;
+	}
+
+	positions = redis_exec_argv(festate->context, members->elements + 2,
+								argv, argvlen);
+	pfree(argv);
+	pfree(argvlen);
+
+	if (!positions)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
+				 errmsg("failed to get positions for key %s: %s",
+						festate->singleton_key, festate->context->errstr)));
+	festate->geo_positions = positions;
+	if (positions->type == REDIS_REPLY_ERROR)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
+				 errmsg("failed to get positions for key %s: %s",
+						festate->singleton_key, positions->str)));
+	if (positions->type != REDIS_REPLY_ARRAY ||
+		positions->elements != members->elements)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
+				 errmsg("unexpected reply shape from GEOPOS for key %s",
+						festate->singleton_key)));
+}
+
+/*
  * redis_start_scan
  *		Issue the commands that begin a scan: fetch a singleton table's
  *		contents, check a pushed-down key, or open a SCAN cursor. Called by
@@ -3068,13 +3145,14 @@ redis_start_scan(RedisFdwExecutionState *festate)
 				break;
 			case PG_REDIS_GEO_TABLE:
 				/*
-				 * There's no direct "get everything" command for geo sets,
-				 * so search a box large enough to cover the whole Earth
-				 * from an arbitrary origin.
+				 * A geo set is a sorted set, so list its members as one,
+				 * and fetch their positions below. Searching an area for
+				 * them does not work: GEOSEARCH never returns a member on
+				 * the maximum longitude or latitude, however large the
+				 * area, though GEOADD accepts both.
 				 */
-				reply = redis_exec(festate->context,
-									 "GEOSEARCH %s FROMLONLAT 0 0 BYBOX 40075 40075 km ASC WITHCOORD",
-									 festate->singleton_key);
+				reply = redis_exec(festate->context, "ZRANGE %s 0 -1",
+								   festate->singleton_key);
 				break;
 			default:
 				;
@@ -3218,6 +3296,9 @@ redis_start_scan(RedisFdwExecutionState *festate)
 	{
 		festate->owned_reply = reply;
 		festate->reply = reply;
+
+		if (festate->table_type == PG_REDIS_GEO_TABLE)
+			redis_fetch_geo_positions(festate);
 	}
 	else
 	{
@@ -3912,48 +3993,48 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 				break;
 		}
 	}
-	else if (festate->table_type == PG_REDIS_GEO_TABLE &&
-			 festate->row < festate->reply->elements)
+	else if (festate->table_type == PG_REDIS_GEO_TABLE)
 	{
 		/*
-		 * GEOSEARCH ... WITHCOORD replies with one entry per member:
-		 * [member, [longitude, latitude]]
+		 * reply holds ZRANGE's members and geo_positions GEOPOS's reply for
+		 * them, which has one entry per member: [longitude, latitude], or nil
+		 * for a member removed between the two commands, which is skipped.
+		 * redis_fetch_geo_positions has checked the two line up.
 		 *
-		 * Verify that shape before indexing into it. check_reply only
-		 * rejects a NULL reply and REDIS_REPLY_ERROR, so nothing has
-		 * established it yet, and a reply element that isn't an array has
-		 * element == NULL - an unchecked entry->element[1] would
-		 * dereference NULL and crash the backend instead of raising an
-		 * error. The tests are ordered so that || short-circuits each
-		 * arity check before the index that depends on it.
+		 * Verify each entry's shape before indexing into it: a reply that
+		 * isn't an array has element == NULL, and indexing it would crash
+		 * the backend instead of raising an error. The reply is freed by
+		 * the scan's cleanup, so it is not freed here before the error.
 		 *
 		 * Requiring strings at the leaves assumes RESP2, which is what we
 		 * get because we never send HELLO 3. Under RESP3 the coordinates
 		 * come back as REDIS_REPLY_DOUBLE and this test has to widen.
 		 */
-		redisReply *entry = festate->reply->element[festate->row];
-		redisReply *coord;
-
-		if (entry->type != REDIS_REPLY_ARRAY || entry->elements != 2 ||
-			entry->element[0]->type != REDIS_REPLY_STRING ||
-			entry->element[1]->type != REDIS_REPLY_ARRAY ||
-			entry->element[1]->elements != 2 ||
-			entry->element[1]->element[0]->type != REDIS_REPLY_STRING ||
-			entry->element[1]->element[1]->type != REDIS_REPLY_STRING)
+		while (!found && festate->row < festate->reply->elements)
 		{
-			ereport(ERROR,
-					(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
-					 errmsg("unexpected reply shape from GEOSEARCH for key %s",
-							festate->singleton_key)));
+			redisReply *member = festate->reply->element[festate->row];
+			redisReply *coord = festate->geo_positions->element[festate->row];
+
+			festate->row++;
+
+			if (coord->type == REDIS_REPLY_NIL)
+				continue;
+
+			if (member->type != REDIS_REPLY_STRING ||
+				coord->type != REDIS_REPLY_ARRAY || coord->elements != 2 ||
+				coord->element[0]->type != REDIS_REPLY_STRING ||
+				coord->element[1]->type != REDIS_REPLY_STRING)
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
+						 errmsg("unexpected reply shape from GEOPOS for key %s",
+								festate->singleton_key)));
+
+			found = true;
+			key = member->str;
+			key_len = member->len;
+			long_str = coord->element[0]->str;
+			lat_str = coord->element[1]->str;
 		}
-
-		coord = entry->element[1];
-
-		found = true;
-		key = entry->element[0]->str;
-		long_str = coord->element[0]->str;
-		lat_str = coord->element[1]->str;
-		festate->row++;
 	}
 	else if (festate->row < festate->reply->elements)
 	{
@@ -4114,6 +4195,11 @@ redisEndForeignScan(ForeignScanState *node)
 			festate->owned_reply = NULL;
 			festate->reply = NULL;
 		}
+		if (festate->geo_positions)
+		{
+			freeReplyObject(festate->geo_positions);
+			festate->geo_positions = NULL;
+		}
 		redis_free_prefetch(festate);
 	}
 }
@@ -4142,6 +4228,11 @@ redisReScanForeignScan(ForeignScanState *node)
 		festate->owned_reply = NULL;
 	}
 	festate->reply = NULL;
+	if (festate->geo_positions)
+	{
+		freeReplyObject(festate->geo_positions);
+		festate->geo_positions = NULL;
+	}
 	if (festate->cursor_id)
 	{
 		pfree(festate->cursor_id);
@@ -5853,7 +5944,7 @@ redis_geo_fill_missing_coords(redisContext *context, RedisFdwModifyState *fmstat
 	}
 
 	/*
-	 * RESP2 returns the coordinates as strings; see the GEOSEARCH path in
+	 * RESP2 returns the coordinates as strings; see the geo scan path in
 	 * redisIterateForeignScan for why that assumption is safe here.
 	 */
 	if (pos->elements != 2 ||
@@ -5881,7 +5972,7 @@ redis_geo_fill_missing_coords(redisContext *context, RedisFdwModifyState *fmstat
 
 /*
  * redis_format_ewkt_point
- *		Format a GEOPOS/GEOSEARCH longitude/latitude pair as EWKT text,
+ *		Format a GEOPOS longitude/latitude pair as EWKT text,
  *		e.g. "SRID=4326;POINT(13.361389 38.115556)", so it can be cast
  *		directly to a PostGIS geometry(Point, 4326).
  */

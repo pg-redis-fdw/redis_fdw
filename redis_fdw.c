@@ -2916,6 +2916,10 @@ redis_free_prefetch(RedisFdwExecutionState *festate)
  *		call after redisEndForeignScan has done the same work frees nothing
  *		twice. pfree() inside redis_free_prefetch is safe here: reset
  *		callbacks run before the context's memory is released.
+ *
+ *		So an error raised mid-scan must leave owned_reply alone: freeing it
+ *		first, without clearing the field, has this free it a second time
+ *		and abort the backend.
  */
 static void
 redis_scan_reset_callback(void *arg)
@@ -3531,9 +3535,12 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 			}
 			else
 			{
+				int			type = cursor->type;
+
+				freeReplyObject(creply);
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-						 errmsg("wrong reply type %d", cursor->type)
+						 errmsg("wrong reply type %d", type)
 						 ));
 			}
 
@@ -3872,7 +3879,6 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 				break;
 
 			case REDIS_REPLY_ARRAY:
-				freeReplyObject(festate->owned_reply);
 				ereport(ERROR, (errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 								errmsg("not expecting an array for a singleton scalar table")));
 				break;
@@ -3898,7 +3904,6 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 				break;
 
 			case REDIS_REPLY_ARRAY:
-				freeReplyObject(festate->owned_reply);
 				ereport(ERROR, (errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 								errmsg("not expecting an array for a single hash property: %s", festate->qual_value)));
 				break;
@@ -3933,7 +3938,6 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 			entry->element[1]->element[0]->type != REDIS_REPLY_STRING ||
 			entry->element[1]->element[1]->type != REDIS_REPLY_STRING)
 		{
-			freeReplyObject(festate->reply);
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 					 errmsg("unexpected reply shape from GEOSEARCH for key %s",
@@ -3973,7 +3977,6 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 					break;
 
 				case REDIS_REPLY_ARRAY:
-					freeReplyObject(festate->owned_reply);
 					ereport(ERROR, (errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 									errmsg("not expecting array for a hash value or zset score")
 									));

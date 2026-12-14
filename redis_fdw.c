@@ -170,6 +170,13 @@ static struct RedisFdwOption valid_options[] =
 	{"dedup", ForeignServerRelationId},
 	{"dedup", ForeignTableRelationId},
 
+	/*
+	 * Redis text is already in the database encoding, so pass it through
+	 * unconverted (the default is to convert to and from UTF-8); table wins
+	 */
+	{"use_database_encoding", ForeignServerRelationId},
+	{"use_database_encoding", ForeignTableRelationId},
+
 	/* Sentinel */
 	{NULL, InvalidOid}
 };
@@ -212,6 +219,8 @@ typedef struct redisTableOptions
 								 * precision) lat/long */
 	int			batch_size;		/* rows per batched INSERT, 1 = no batching */
 	int			dedup;			/* dedup option: -1 unset, 0 off, 1 on */
+	int			convert_utf8;	/* -1 unset (then 1), 0 off, 1 on; the
+								 * inverse of use_database_encoding */
 } redisTableOptions;
 
 typedef struct
@@ -280,6 +289,7 @@ typedef struct RedisFdwExecutionState
 	bool		with_scores;	/* non-singleton zset table has a 3rd
 								 * (scores array) column */
 	bool		dedup;			/* drop keys a SCAN/SSCAN lists again */
+	bool		convert_utf8;	/* Redis text is UTF-8: convert it */
 	bool		repeated;		/* test_repeat_scan has gone round again */
 	MemoryContext dedup_cxt;	/* holds seen_keys; NULL unless dedup */
 	HTAB	   *seen_keys;		/* RedisSeenKey of every key listed so far */
@@ -325,6 +335,7 @@ typedef struct RedisFdwModifyState
 	FmgrInfo   *p_flinfo;
 	redis_val_type *val_types;	/* column value type categories */
 	int			batch_size;		/* batch_size option, 1 if unset */
+	bool		convert_utf8;	/* Redis text is UTF-8: convert it */
 } RedisFdwModifyState;
 
 /* initial cursor */
@@ -551,7 +562,8 @@ static size_t redis_reply_size(const redisReply *reply);
 static void redis_bound_prefetch_window(RedisFdwExecutionState *festate,
 										redisReply **values, long long n);
 static bool redis_value_reply_skippable(redisReply *reply);
-static void redis_check_value_reply(redisReply *reply, const char *key);
+static void redis_check_value_reply(redisReply *reply, const char *key,
+									bool convert);
 static void redis_free_prefetch(RedisFdwExecutionState *festate);
 static void redis_scan_reset_callback(void *arg);
 
@@ -617,9 +629,10 @@ static char *redis_escape_glob(const char *str);
 #define RTYPE(t)	(1 << (t))
 #define RTYPE_ANY	0
 
-static char *redis_array_to_text(redisReply *reply, int offset, int stride);
+static char *redis_array_to_text(redisReply *reply, int offset, int stride,
+								 bool convert);
 static Datum process_redis_array(redisReply *reply, Oid elem_type,
-								 int offset, int stride);
+								 int offset, int stride, bool convert);
 static void check_reply(redisReply *reply, redisContext *context,
 						int allowed, int error_code, char *message, char *arg);
 static redisReply *redis_command_impl(redisContext *context,
@@ -639,10 +652,13 @@ static redisReply *redis_command2_impl(redisContext *context,
 #define redis_command2(ctx, cmd, arg1, arg1_len, arg2, arg2_len) \
 	redis_command2_impl(ctx, cmd, sizeof(cmd) - 1, arg1, arg1_len, arg2, arg2_len)
 static inline redis_val_type classify_type(Oid typid);
-static inline void redis_verify_text(const char *str);
+static char *redis_text_in(const char *s, int len, bool convert);
+static char *redis_text_out(const char *s, int len, bool convert);
+static char *redis_output_string(FmgrInfo *flinfo, Datum datum, bool convert);
+static char *redis_message_text(const char *s, bool convert);
 static inline bool redis_zset_has_scores_column(redis_table_type table_type,
 									const char *singleton_key, int natts);
-static void get_datum_as_string(Datum datum, redis_val_type valtype,
+static void get_datum_as_string(Datum datum, redis_val_type valtype, bool convert,
 						FmgrInfo *flinfo, const char **data, size_t *len);
 static void redis_geo_fill_missing_coords(redisContext *context,
 						RedisFdwModifyState *fmstate,
@@ -1707,6 +1723,18 @@ redis_fdw_validator(PG_FUNCTION_ARGS)
 						 errmsg("\"dedup\" must be a Boolean value: %s", val)));
 		}
 
+		if (strcmp(def->defname, "use_database_encoding") == 0)
+		{
+			char	   *val = defGetString(def);
+			bool		b;
+
+			if (!parse_bool(val, &b))
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("\"use_database_encoding\" must be a Boolean value: %s",
+								val)));
+		}
+
 		if (strcmp(def->defname, "address") == 0)
 		{
 			if (svr_address)
@@ -1925,6 +1953,7 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 	table_options->geo_ewkt = false;
 	table_options->batch_size = 0;
 	table_options->dedup = -1;
+	table_options->convert_utf8 = -1;
 
 	/*
 	 * Extract options from FDW objects. We only need to worry about server
@@ -1981,6 +2010,15 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 			table_options->dedup = b ? 1 : 0;
 		}
 
+		if (strcmp(def->defname, "use_database_encoding") == 0 &&
+			table_options->convert_utf8 == -1)
+		{
+			bool		b = false;
+
+			(void) parse_bool(defGetString(def), &b);
+			table_options->convert_utf8 = b ? 0 : 1;
+		}
+
 		if (strcmp(def->defname, "tabletype") == 0)
 		{
 			char	   *typeval = defGetString(def);
@@ -2012,6 +2050,60 @@ redisGetOptions(Oid foreigntableid, redisTableOptions *table_options)
 
 	if (!table_options->database)
 		table_options->database = 0;
+
+	if (table_options->convert_utf8 == -1)
+		table_options->convert_utf8 = 1;
+
+	/*
+	 * Refuse conversion where it cannot be done right. PostgreSQL has no
+	 * conversion between UTF-8 and MULE_INTERNAL at all (which PostgreSQL 19
+	 * removed). And it converts
+	 * some UTF-8 characters into byte sequences that EUC_JIS_2004 (the C1
+	 * controls) and EUC_TW (CNS planes 3 to 7) do not accept themselves;
+	 * pg_any_to_server() does not check what a conversion produced, so such
+	 * a value would reach the database as invalid text.
+	 */
+	if (table_options->convert_utf8)
+	{
+		int			enc = GetDatabaseEncoding();
+		bool		no_conversion = false;
+
+#if PG_VERSION_NUM < 190000
+		no_conversion = (enc == PG_MULE_INTERNAL);
+#endif
+
+		if (no_conversion || enc == PG_EUC_JIS_2004 || enc == PG_EUC_TW)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("UTF-8 conversion is not supported in a database with encoding \"%s\"",
+							GetDatabaseEncodingName()),
+					 no_conversion ?
+					 errdetail("PostgreSQL has no conversion between UTF-8 and this encoding.") :
+					 errdetail("PostgreSQL converts some UTF-8 characters into byte sequences this encoding does not accept."),
+					 errhint("Set use_database_encoding to true on the server or the table to pass bytes through unchanged.")));
+	}
+
+	/*
+	 * Every string redis_fdw holds, compares or sends is in Redis's
+	 * encoding, so these are converted once, here: a key prefix in the
+	 * database encoding compared with a key in UTF-8 would refuse good keys
+	 * and accept bad ones without a word.
+	 */
+	if (table_options->convert_utf8)
+	{
+		if (table_options->keyprefix)
+			table_options->keyprefix =
+				redis_text_out(table_options->keyprefix,
+							   strlen(table_options->keyprefix), true);
+		if (table_options->keyset)
+			table_options->keyset =
+				redis_text_out(table_options->keyset,
+							   strlen(table_options->keyset), true);
+		if (table_options->singleton_key)
+			table_options->singleton_key =
+				redis_text_out(table_options->singleton_key,
+							   strlen(table_options->singleton_key), true);
+	}
 
 	/*
 	 * Validate the declared column count against what this table type's
@@ -2567,6 +2659,7 @@ redisBeginForeignScan(ForeignScanState *node, int eflags)
 	festate->table_type = table_options.table_type;
 	festate->geo_ewkt = table_options.geo_ewkt;
 	festate->dedup = (table_options.dedup == 1);
+	festate->convert_utf8 = table_options.convert_utf8;
 	festate->repeated = false;
 	festate->dedup_cxt = NULL;
 	festate->seen_keys = NULL;
@@ -2586,7 +2679,9 @@ redisBeginForeignScan(ForeignScanState *node, int eflags)
 														 festate->singleton_key,
 														 node->ss.ss_currentRelation->rd_att->natts);
 
-	festate->qual_value = pushdown ? qual_value : NULL;
+	festate->qual_value = pushdown ?
+		redis_text_out(qual_value, strlen(qual_value), festate->convert_utf8) :
+		NULL;
 
 	/* OK, we connected. If this is an EXPLAIN, bail out now */
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
@@ -2771,7 +2866,7 @@ redis_value_reply_skippable(redisReply *reply)
  *		already been read off it, and the connection cache owns it.
  */
 static void
-redis_check_value_reply(redisReply *reply, const char *key)
+redis_check_value_reply(redisReply *reply, const char *key, bool convert)
 {
 	char	   *err;
 
@@ -2789,7 +2884,7 @@ redis_check_value_reply(redisReply *reply, const char *key)
 
 	ereport(ERROR,
 			(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-			 errmsg("failed to get the value for key \"%s\": %s", key, err)));
+			 errmsg("failed to get the value for key \"%s\": %s", redis_message_text(key, convert), err)));
 }
 
 /*
@@ -3046,7 +3141,7 @@ redis_fetch_geo_positions(RedisFdwExecutionState *festate)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 				 errmsg("unexpected reply shape from ZRANGE for key %s",
-						festate->singleton_key)));
+						redis_message_text(festate->singleton_key, festate->convert_utf8))));
 	if (members->elements == 0)
 		return;
 
@@ -3062,7 +3157,7 @@ redis_fetch_geo_positions(RedisFdwExecutionState *festate)
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 					 errmsg("unexpected reply shape from ZRANGE for key %s",
-							festate->singleton_key)));
+							redis_message_text(festate->singleton_key, festate->convert_utf8))));
 		argv[i + 2] = members->element[i]->str;
 		argvlen[i + 2] = members->element[i]->len;
 	}
@@ -3076,19 +3171,19 @@ redis_fetch_geo_positions(RedisFdwExecutionState *festate)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
 				 errmsg("failed to get positions for key %s: %s",
-						festate->singleton_key, festate->context->errstr)));
+						redis_message_text(festate->singleton_key, festate->convert_utf8), festate->context->errstr)));
 	festate->geo_positions = positions;
 	if (positions->type == REDIS_REPLY_ERROR)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
 				 errmsg("failed to get positions for key %s: %s",
-						festate->singleton_key, positions->str)));
+						redis_message_text(festate->singleton_key, festate->convert_utf8), positions->str)));
 	if (positions->type != REDIS_REPLY_ARRAY ||
 		positions->elements != members->elements)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 				 errmsg("unexpected reply shape from GEOPOS for key %s",
-						festate->singleton_key)));
+						redis_message_text(festate->singleton_key, festate->convert_utf8))));
 }
 
 /*
@@ -3204,7 +3299,7 @@ redis_start_scan(RedisFdwExecutionState *festate)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
 						 errmsg("failed to get the value for key \"%s\": %s",
-								festate->qual_value, err)));
+								redis_message_text(festate->qual_value, festate->convert_utf8), err)));
 			}
 
 			if (sreply)
@@ -3317,7 +3412,7 @@ redis_start_scan(RedisFdwExecutionState *festate)
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 					 errmsg("unexpected reply shape from %s",
-							festate->cursor_search_string)));
+							redis_message_text(festate->cursor_search_string, festate->convert_utf8))));
 		}
 
 		cursor = reply->element[0];
@@ -3605,7 +3700,7 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 						 errmsg("unexpected reply shape from %s",
-								festate->cursor_search_string)));
+								redis_message_text(festate->cursor_search_string, festate->convert_utf8))));
 			}
 
 			cursor = creply->element[0];
@@ -3678,7 +3773,7 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 				if (festate->prefetch == NULL || idx < 0 ||
 					idx >= festate->prefetch_n || festate->prefetch[idx] == NULL)
 					ereport(ERROR, (errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
-									errmsg("no value fetched for key \"%s\"", key)));
+									errmsg("no value fetched for key \"%s\"", redis_message_text(key, festate->convert_utf8))));
 				reply = festate->prefetch[idx];
 				festate->prefetch[idx] = NULL;
 
@@ -3702,7 +3797,7 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 			 * goes round once whatever came back - the skip loop never sees it.
 			 */
 			if (!redis_value_reply_skippable(reply))
-				redis_check_value_reply(reply, key);
+				redis_check_value_reply(reply, key, festate->convert_utf8);
 
 			if (festate->qual_value != NULL || festate->row <= festate->reply->elements)
 			{
@@ -3732,18 +3827,22 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 							if (has_array)
 								array_datum = process_redis_array(reply,
 																  festate->array_elem_type,
-																  0, stride);
+																  0, stride,
+																  festate->convert_utf8);
 							else
-								data = redis_array_to_text(reply, 0, stride);
+								data = redis_array_to_text(reply, 0, stride,
+														   festate->convert_utf8);
 
 							if (festate->with_scores)
 							{
 								if (festate->scores_elem_type != InvalidOid)
 									scores_datum = process_redis_array(reply,
 																	   festate->scores_elem_type,
-																	   1, 2);
+																	   1, 2,
+																	   festate->convert_utf8);
 								else
-									scores = redis_array_to_text(reply, 1, 2);
+									scores = redis_array_to_text(reply, 1, 2,
+																 festate->convert_utf8);
 							}
 						}
 						found = true;
@@ -3771,20 +3870,21 @@ redisIterateForeignScanMulti(ForeignScanState *node)
 	if (found)
 	{
 		/*
-		 * Check the encoding of every string bound for a text-like column.
-		 * An array value column has been checked element by element, and so
-		 * have the elements of a scores column built as an array literal -
-		 * and Redis formats a zset score itself, so it has no byte an
-		 * encoding could reject - but the literal is what reaches the
-		 * column, so check what is stored rather than resting on either.
+		 * Convert (or, with use_database_encoding on, check the encoding of) every
+		 * string bound for a text-like column. An array value column has
+		 * been converted element by element in process_redis_array. An
+		 * array literal built for a text column by redis_array_to_text is
+		 * converted here, once, as a whole: quoting it added only '"' and
+		 * '\\' bytes, which never occur inside a multibyte UTF-8 character.
 		 */
 		if (festate->val_types[0] != REDIS_VAL_BYTEA)
-			redis_verify_text(key);
+			key = redis_text_in(key, strlen(key), festate->convert_utf8);
 		if (data != NULL && !has_bytea && !has_array)
-			redis_verify_text(data);
+			data = redis_text_in(data, strlen(data), festate->convert_utf8);
 		if (scores != NULL && festate->natts >= 3 &&
 			festate->val_types[2] != REDIS_VAL_BYTEA)
-			redis_verify_text(scores);
+			scores = redis_text_in(scores, strlen(scores),
+								   festate->convert_utf8);
 
 		if (has_bytea || has_array || festate->with_scores)
 		{
@@ -3989,7 +4089,7 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 
 			case REDIS_REPLY_ARRAY:
 				ereport(ERROR, (errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
-								errmsg("not expecting an array for a single hash property: %s", festate->qual_value)));
+								errmsg("not expecting an array for a single hash property: %s", redis_message_text(festate->qual_value, festate->convert_utf8))));
 				break;
 		}
 	}
@@ -4027,7 +4127,7 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
 						 errmsg("unexpected reply shape from GEOPOS for key %s",
-								festate->singleton_key)));
+								redis_message_text(festate->singleton_key, festate->convert_utf8))));
 
 			found = true;
 			key = member->str;
@@ -4074,15 +4174,16 @@ redisIterateForeignScanSingleton(ForeignScanState *node)
 	if (found)
 	{
 		/*
-		 * Check the encoding of every string bound for a text-like column:
+		 * Convert (or, with use_database_encoding on, check the encoding of) every
+		 * string bound for a text-like column:
 		 * key fills column 0 and data column 1. A geo table's coordinates
 		 * are numbers formatted by Redis.
 		 */
 		if (key != NULL && festate->val_types[0] != REDIS_VAL_BYTEA)
-			redis_verify_text(key);
+			key = redis_text_in(key, strlen(key), festate->convert_utf8);
 		if (data != NULL && festate->natts > 1 &&
 			festate->val_types[1] != REDIS_VAL_BYTEA)
-			redis_verify_text(data);
+			data = redis_text_in(data, strlen(data), festate->convert_utf8);
 
 		if (has_bytea)
 		{
@@ -4399,32 +4500,103 @@ redisGetQual(Node *node, TupleDesc tupdesc, PlanState *planstate,
 }
 
 /*
- * redis_verify_text
- *		Reject a Redis string that is not valid in the database encoding.
+ * redis_text_in
+ *		Turn a Redis string bound for a text-like column into the database
+ *		encoding.
  *
- *		Redis stores bytes. The text input functions, and CStringGetTextDatum,
- *		take a C string as it is, so a value that is not valid in the
- *		database encoding would otherwise reach a text column unchecked, and
- *		anything that later copies it into a table stores the invalid bytes.
- *		Array elements already get this check in
- *		append_quoted_array_element() and process_redis_array(); this applies
- *		it to the scalar key and value as well. Values that are not text
- *		belong in a bytea column, which keeps the bytes as they are.
+ *		Redis stores bytes, and redis_fdw takes the text in it to be UTF-8:
+ *		with convert on, the string is converted from UTF-8, which also
+ *		rejects a string that is not valid UTF-8, or that holds a character
+ *		the database encoding has no equivalent for. With convert
+ *		off, it is passed through as before, only checked to be valid in the
+ *		database encoding: the text input functions, and CStringGetTextDatum,
+ *		take a C string as it is, so a value that is not valid would otherwise
+ *		reach a text column unchecked. Values that are not text belong in a
+ *		bytea column, which never comes here.
  *
- *		The length is strlen(str), not the length Redis reported, because
- *		that is the length the callers of this store: CStringGetTextDatum()
- *		and the type input functions both stop at the first NUL byte, so a
- *		value holding one is stored truncated there, and the check has to
- *		cover what is stored rather than what was read. The two array call
- *		sites keep calling pg_verifymbstr() directly for the same reason read
- *		the other way round: cstring_to_text_with_len() stores the full
- *		Redis-reported length, NUL bytes and all, so all of it has to be
- *		verified and this helper would check too little.
+ *		The result is NUL-terminated and may be s itself. Both checks reject
+ *		a NUL byte, so its strlen() is its length. The scalar callers pass
+ *		strlen(str), not the length Redis reported, because what they store
+ *		stops at the first NUL byte; the array callers pass the Redis length,
+ *		because cstring_to_text_with_len() would store all of it.
  */
-static inline void
-redis_verify_text(const char *str)
+static char *
+redis_text_in(const char *s, int len, bool convert)
 {
-	pg_verifymbstr(str, strlen(str), false);
+	char	   *res;
+
+	if (convert)
+		res = pg_any_to_server(s, len, PG_UTF8);
+	else
+	{
+		pg_verifymbstr(s, len, false);
+		res = (char *) s;
+	}
+
+	if (res == s && s[len] != '\0')
+		res = pnstrdup(s, len);
+
+	return res;
+}
+
+/*
+ * redis_text_out
+ *		Turn a string in the database encoding into the bytes sent to Redis:
+ *		UTF-8 with convert on, unchanged with it off. The result may be s
+ *		itself; it is NUL-terminated if s was, or if it was converted.
+ */
+static char *
+redis_text_out(const char *s, int len, bool convert)
+{
+	if (!convert)
+		return (char *) s;
+
+	return pg_server_to_any(s, len, PG_UTF8);
+}
+
+/*
+ * redis_output_string
+ *		A column value as the C string sent to Redis: its output function's
+ *		result, in Redis's encoding.
+ */
+static char *
+redis_output_string(FmgrInfo *flinfo, Datum datum, bool convert)
+{
+	char	   *str = OutputFunctionCall(flinfo, datum);
+
+	return redis_text_out(str, strlen(str), convert);
+}
+
+/*
+ * redis_message_text
+ *		A string in Redis's encoding - a key, a qual value, a prefix - made
+ *		safe to quote in a message, which PostgreSQL takes to be in the
+ *		database encoding.
+ *
+ *		With conversion off, or in a UTF-8 database, the two encodings are
+ *		the same and s is returned as it is. Otherwise s is UTF-8 that the
+ *		database encoding may not be able to hold, and converting it could
+ *		fail while an error is being reported; so every non-ASCII byte is
+ *		written as \xNN instead, which every server encoding can hold.
+ */
+static char *
+redis_message_text(const char *s, bool convert)
+{
+	StringInfoData buf;
+
+	if (!convert || GetDatabaseEncoding() == PG_UTF8)
+		return (char *) s;
+
+	initStringInfo(&buf);
+	for (const unsigned char *p = (const unsigned char *) s; *p; p++)
+	{
+		if (*p >= 0x80)
+			appendStringInfo(&buf, "\\x%02x", *p);
+		else
+			appendStringInfoChar(&buf, (char) *p);
+	}
+
+	return buf.data;
 }
 
 /*
@@ -4433,12 +4605,22 @@ redis_verify_text(const char *str)
  *		backslash-escaped PostgreSQL array literal element.
  */
 static void
-append_quoted_array_element(StringInfo buf, const char *str, int len)
+append_quoted_array_element(StringInfo buf, const char *str, int len,
+							bool convert)
 {
 	char	   *quoted;
 	char	   *crs;
 
-	pg_verifymbstr(str, len, false);
+	/*
+	 * Check each element in full here, in the encoding it is in, because the
+	 * literal is built as a C string and an element with a NUL byte would
+	 * cut it short unseen; both checks reject one. The whole literal is
+	 * converted later, by the caller of redis_array_to_text.
+	 */
+	if (convert)
+		pg_verify_mbstr(PG_UTF8, str, len, false);
+	else
+		pg_verifymbstr(str, len, false);
 	quoted = palloc(len * 2 + 3);
 	crs = quoted;
 	*crs++ = '"';
@@ -4460,7 +4642,7 @@ append_quoted_array_element(StringInfo buf, const char *str, int len)
  *		Used for scalar text columns that receive array data from Redis.
  */
 static char *
-redis_array_to_text(redisReply *reply, int offset, int stride)
+redis_array_to_text(redisReply *reply, int offset, int stride, bool convert)
 {
 	StringInfo	res = makeStringInfo();
 	bool		need_sep = false;
@@ -4483,7 +4665,7 @@ redis_array_to_text(redisReply *reply, int offset, int stride)
 		{
 			case REDIS_REPLY_STATUS:
 			case REDIS_REPLY_STRING:
-				append_quoted_array_element(res, ir->str, ir->len);
+				append_quoted_array_element(res, ir->str, ir->len, convert);
 				break;
 			case REDIS_REPLY_INTEGER:
 				appendStringInfo(res, "%lld", ir->integer);
@@ -4504,10 +4686,11 @@ redis_array_to_text(redisReply *reply, int offset, int stride)
  * process_redis_array
  *		Build a text[] or bytea[] datum from a Redis array reply.
  *		For bytea, this preserves binary data including embedded NUL bytes.
- *		For text, validates UTF-8 encoding.
+ *		For text, converts from UTF-8 when convert is on (see redis_text_in).
  */
 static Datum
-process_redis_array(redisReply *reply, Oid elem_type, int offset, int stride)
+process_redis_array(redisReply *reply, Oid elem_type, int offset, int stride,
+					bool convert)
 {
 	Datum	   *elems;
 	int			nelems = (reply->elements > offset)
@@ -4562,15 +4745,21 @@ process_redis_array(redisReply *reply, Oid elem_type, int offset, int stride)
 				}
 				else if (is_text)
 				{
-					pg_verifymbstr(ir->str, ir->len, false);
-					elems[n] = PointerGetDatum(cstring_to_text_with_len(ir->str, ir->len));
+					char	   *val = redis_text_in(ir->str, ir->len, convert);
+
+					elems[n] = PointerGetDatum(cstring_to_text(val));
 				}
 				else
 				{
-					char	   *val = pnstrdup(ir->str, ir->len);
+					/*
+					 * Converted when convert is on; with it off, passed to
+					 * the input function unchecked, as before.
+					 */
+					char	   *val = convert ?
+						redis_text_in(ir->str, ir->len, true) :
+						pnstrdup(ir->str, ir->len);
 
 					elems[n] = InputFunctionCall(&inputproc, val, typioparam, -1);
-					pfree(val);
 				}
 				break;
 			case REDIS_REPLY_INTEGER:
@@ -4789,6 +4978,7 @@ redisBeginForeignModify(ModifyTableState *mtstate,
 	fmstate->keyset = table_options.keyset;
 	fmstate->singleton_key = table_options.singleton_key;
 	fmstate->batch_size = table_options.batch_size > 0 ? table_options.batch_size : 1;
+	fmstate->convert_utf8 = table_options.convert_utf8;
 	fmstate->singleton_key_len = table_options.singleton_key ? strlen(table_options.singleton_key) : 0;
 	fmstate->table_type = table_options.table_type;
 	fmstate->geo_ewkt = table_options.geo_ewkt;
@@ -5199,7 +5389,7 @@ redis_zset_has_scores_column(redis_table_type table_type,
  *		For other types, uses OutputFunctionCall (caller must ensure result is pfree'd).
  */
 static void
-get_datum_as_string(Datum datum, redis_val_type valtype,
+get_datum_as_string(Datum datum, redis_val_type valtype, bool convert,
 					FmgrInfo *flinfo, const char **data, size_t *len)
 {
 	switch (valtype)
@@ -5210,6 +5400,16 @@ get_datum_as_string(Datum datum, redis_val_type valtype,
 
 				*data = VARDATA_ANY(t);
 				*len = VARSIZE_ANY_EXHDR(t);
+				if (convert)
+				{
+					char	   *conv = redis_text_out(*data, *len, true);
+
+					if (conv != *data)
+					{
+						*data = conv;
+						*len = strlen(conv);
+					}
+				}
 			}
 			break;
 		case REDIS_VAL_BYTEA:
@@ -5223,7 +5423,7 @@ get_datum_as_string(Datum datum, redis_val_type valtype,
 		case REDIS_VAL_OTHER:
 		default:
 			{
-				char	   *str = OutputFunctionCall(flinfo, datum);
+				char	   *str = redis_output_string(flinfo, datum, convert);
 
 				*data = str;
 				*len = strlen(str);
@@ -5262,7 +5462,7 @@ redisExecForeignInsert(EState *estate,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 				 errmsg("cannot insert NULL key into a Redis table")
 				 ));
-	get_datum_as_string(key, fmstate->val_types[0],
+	get_datum_as_string(key, fmstate->val_types[0], fmstate->convert_utf8,
 						&fmstate->p_flinfo[0], &key_data, &key_len);
 
 	if (fmstate->singleton_key)
@@ -5327,10 +5527,10 @@ redisExecForeignInsert(EState *estate,
 				if (fmstate->table_type == PG_REDIS_SCALAR_TABLE)
 					keyval = fmstate->singleton_key;
 				else
-					keyval = OutputFunctionCall(&fmstate->p_flinfo[0], key);
+					keyval = redis_output_string(&fmstate->p_flinfo[0], key, fmstate->convert_utf8);
 				ereport(ERROR,
 						(errcode(ERRCODE_UNIQUE_VIOLATION),
-						 errmsg("key already exists: %s", keyval)));
+						 errmsg("key already exists: %s", redis_message_text(keyval, fmstate->convert_utf8))));
 			}
 		}
 
@@ -5383,7 +5583,7 @@ redisExecForeignInsert(EState *estate,
 					const char *val_data;
 					size_t		val_len;
 
-					get_datum_as_string(extra, fmstate->val_types[1],
+					get_datum_as_string(extra, fmstate->val_types[1], fmstate->convert_utf8,
 										&fmstate->p_flinfo[1], &val_data, &val_len);
 					sreply = redis_command(context, "HSET",
 										   fmstate->singleton_key, fmstate->singleton_key_len,
@@ -5396,7 +5596,7 @@ redisExecForeignInsert(EState *estate,
 					size_t		extra_len;
 
 					/* score comes BEFORE value in ZADD */
-					get_datum_as_string(extra, fmstate->val_types[1],
+					get_datum_as_string(extra, fmstate->val_types[1], fmstate->convert_utf8,
 										&fmstate->p_flinfo[1], &extra_data, &extra_len);
 					sreply = redis_command(context, "ZADD",
 										   fmstate->singleton_key, fmstate->singleton_key_len,
@@ -5424,10 +5624,10 @@ redisExecForeignInsert(EState *estate,
 					}
 					else
 					{
-						get_datum_as_string(extra, fmstate->val_types[1],
+						get_datum_as_string(extra, fmstate->val_types[1], fmstate->convert_utf8,
 											&fmstate->p_flinfo[1],
 											(const char **) &lat_data, &lat_len);
-						get_datum_as_string(extra2, fmstate->val_types[2],
+						get_datum_as_string(extra2, fmstate->val_types[2], fmstate->convert_utf8,
 											&fmstate->p_flinfo[2],
 											(const char **) &long_data, &long_len);
 					}
@@ -5459,10 +5659,12 @@ redisExecForeignInsert(EState *estate,
 		 * Get keyval for error message only if needed. In a singleton-key
 		 * table it is a member, field or element of the key, not a key.
 		 */
-		keyval = OutputFunctionCall(&fmstate->p_flinfo[0], key);
+		keyval = redis_output_string(&fmstate->p_flinfo[0], key, fmstate->convert_utf8);
 		check_reply(sreply, context, RTYPE(REDIS_REPLY_INTEGER) | RTYPE(REDIS_REPLY_STATUS), ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
 					"cannot insert %s",
-					psprintf("%s into key %s", keyval, fmstate->singleton_key));
+					psprintf("%s into key %s",
+							 redis_message_text(keyval, fmstate->convert_utf8),
+							 redis_message_text(fmstate->singleton_key, fmstate->convert_utf8)));
 		freeReplyObject(sreply);
 	}
 	else /* if not a singleton key table */
@@ -5482,7 +5684,7 @@ redisExecForeignInsert(EState *estate,
 		redis_val_type score_valtype = REDIS_VAL_OTHER;
 
 		/* For non-singleton, get keyval for prefix checks and error messages */
-		keyval = OutputFunctionCall(&fmstate->p_flinfo[0], key);
+		keyval = redis_output_string(&fmstate->p_flinfo[0], key, fmstate->convert_utf8);
 
 		if (isnull)
 			ereport(ERROR,
@@ -5509,7 +5711,7 @@ redisExecForeignInsert(EState *estate,
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("key '%s' does not match table key prefix '%s'",
-							keyval, fmstate->keyprefix)
+							redis_message_text(keyval, fmstate->convert_utf8), redis_message_text(fmstate->keyprefix, fmstate->convert_utf8))
 					 ));
 
 		/*
@@ -5531,7 +5733,7 @@ redisExecForeignInsert(EState *estate,
 				freeReplyObject(sreply);
 				ereport(ERROR,
 						(errcode(ERRCODE_UNIQUE_VIOLATION),
-						 errmsg("key already exists: %s", keyval)));
+						 errmsg("key already exists: %s", redis_message_text(keyval, fmstate->convert_utf8))));
 			}
 
 			freeReplyObject(sreply);
@@ -5625,7 +5827,7 @@ redisExecForeignInsert(EState *estate,
 					const char *argv[4];
 					size_t		argvlen[4];
 
-					get_datum_as_string(value, fmstate->val_types[1],
+					get_datum_as_string(value, fmstate->val_types[1], fmstate->convert_utf8,
 										&fmstate->p_flinfo[1], &data, &len);
 					argv[0] = "SET";
 					argvlen[0] = 3;
@@ -5639,13 +5841,13 @@ redisExecForeignInsert(EState *estate,
 					check_reply(sreply, context,
 								RTYPE(REDIS_REPLY_STATUS) | RTYPE(REDIS_REPLY_NIL),
 								ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-								"could not add key %s", keyval);
+								"could not add key %s", redis_message_text(keyval, fmstate->convert_utf8));
 					if (sreply->type == REDIS_REPLY_NIL)
 					{
 						freeReplyObject(sreply);
 						ereport(ERROR,
 								(errcode(ERRCODE_UNIQUE_VIOLATION),
-								 errmsg("key already exists: %s", keyval)));
+								 errmsg("key already exists: %s", redis_message_text(keyval, fmstate->convert_utf8))));
 					}
 					freeReplyObject(sreply);
 				}
@@ -5663,7 +5865,7 @@ redisExecForeignInsert(EState *estate,
 					argv[1] = key_data;
 					argvlen[1] = key_len;
 					for (i = 0; i < nitems; i++)
-						get_datum_as_string(elements[i], elem_valtype,
+						get_datum_as_string(elements[i], elem_valtype, fmstate->convert_utf8,
 											&fmstate->p_flinfo[1],
 											&argv[2 + i], &argvlen[2 + i]);
 					sreply = redis_exec_argv(context, argc, argv, argvlen);
@@ -5686,7 +5888,7 @@ redisExecForeignInsert(EState *estate,
 					argv[1] = key_data;
 					argvlen[1] = key_len;
 					for (i = 0; i < nitems; i++)
-						get_datum_as_string(elements[i], elem_valtype,
+						get_datum_as_string(elements[i], elem_valtype, fmstate->convert_utf8,
 											&fmstate->p_flinfo[1],
 											&argv[2 + i], &argvlen[2 + i]);
 					sreply = redis_exec_argv(context, argc, argv, argvlen);
@@ -5709,7 +5911,7 @@ redisExecForeignInsert(EState *estate,
 					argv[1] = key_data;
 					argvlen[1] = key_len;
 					for (i = 0; i < nitems; i++)
-						get_datum_as_string(elements[i], elem_valtype,
+						get_datum_as_string(elements[i], elem_valtype, fmstate->convert_utf8,
 											&fmstate->p_flinfo[1],
 											&argv[2 + i], &argvlen[2 + i]);
 					sreply = redis_exec_argv(context, argc, argv, argvlen);
@@ -5741,7 +5943,7 @@ redisExecForeignInsert(EState *estate,
 						size_t		score_len;
 
 						if (fmstate->with_scores)
-							get_datum_as_string(score_elements[i], score_valtype,
+							get_datum_as_string(score_elements[i], score_valtype, fmstate->convert_utf8,
 												&fmstate->p_flinfo[fmstate->scores_pidx],
 												&score_data, &score_len);
 						else
@@ -5752,7 +5954,7 @@ redisExecForeignInsert(EState *estate,
 						}
 
 						/* score comes BEFORE value in ZADD */
-						get_datum_as_string(elements[i], elem_valtype,
+						get_datum_as_string(elements[i], elem_valtype, fmstate->convert_utf8,
 											&fmstate->p_flinfo[1], &data, &len);
 
 						zargv[2 + 2 * i] = score_data;
@@ -5791,7 +5993,7 @@ redisExecForeignInsert(EState *estate,
 									keyval, strlen(keyval));
 			check_reply(sreply, context, RTYPE(REDIS_REPLY_INTEGER),
 						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"could not add keyset element %s", keyval);
+						"could not add keyset element %s", redis_message_text(keyval, fmstate->convert_utf8));
 			freeReplyObject(sreply);
 		}
 	}
@@ -5828,11 +6030,11 @@ redisExecForeignDelete(EState *estate,
 								 &isNull);
 
 	/* Get key data for Redis command */
-	get_datum_as_string(datum, fmstate->val_types[0],
+	get_datum_as_string(datum, fmstate->val_types[0], fmstate->convert_utf8,
 						&fmstate->p_flinfo[0], &key_data, &key_len);
 
 	/* Get text representation for error messages */
-	keyval = OutputFunctionCall(&fmstate->p_flinfo[0], datum);
+	keyval = redis_output_string(&fmstate->p_flinfo[0], datum, fmstate->convert_utf8);
 
 	if (fmstate->singleton_key)
 	{
@@ -5875,7 +6077,7 @@ redisExecForeignDelete(EState *estate,
 
 	check_reply(reply, context, RTYPE(REDIS_REPLY_INTEGER),
 				ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-				"failed to delete key %s", keyval);
+				"failed to delete key %s", redis_message_text(keyval, fmstate->convert_utf8));
 	freeReplyObject(reply);
 
 	if (fmstate->keyset)
@@ -5886,7 +6088,7 @@ redisExecForeignDelete(EState *estate,
 
 		check_reply(reply, context, RTYPE(REDIS_REPLY_INTEGER),
 					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"failed to delete keyset element %s", keyval);
+					"failed to delete keyset element %s", redis_message_text(keyval, fmstate->convert_utf8));
 		freeReplyObject(reply);
 
 	}
@@ -5918,7 +6120,7 @@ redis_geo_fill_missing_coords(redisContext *context, RedisFdwModifyState *fmstat
 							 NULL, 0, member_data, member_len);
 	check_reply(posreply, context, RTYPE(REDIS_REPLY_ARRAY),
 				ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-				"getting position for key %s", keyval);
+				"getting position for key %s", redis_message_text(keyval, fmstate->convert_utf8));
 
 	/*
 	 * check_reply only rejects a NULL reply and REDIS_REPLY_ERROR, so the
@@ -5930,7 +6132,7 @@ redis_geo_fill_missing_coords(redisContext *context, RedisFdwModifyState *fmstat
 		freeReplyObject(posreply);
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
-				 errmsg("unexpected reply shape from GEOPOS for key %s", keyval)));
+				 errmsg("unexpected reply shape from GEOPOS for key %s", redis_message_text(keyval, fmstate->convert_utf8))));
 	}
 
 	pos = posreply->element[0];
@@ -5940,7 +6142,7 @@ redis_geo_fill_missing_coords(redisContext *context, RedisFdwModifyState *fmstat
 		freeReplyObject(posreply);
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
-				 errmsg("could not find current position for key %s", keyval)));
+				 errmsg("could not find current position for key %s", redis_message_text(keyval, fmstate->convert_utf8))));
 	}
 
 	/*
@@ -5954,7 +6156,7 @@ redis_geo_fill_missing_coords(redisContext *context, RedisFdwModifyState *fmstat
 		freeReplyObject(posreply);
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_REPLY),
-				 errmsg("unexpected reply shape from GEOPOS for key %s", keyval)));
+				 errmsg("unexpected reply shape from GEOPOS for key %s", redis_message_text(keyval, fmstate->convert_utf8))));
 	}
 
 	if (!*lon)
@@ -6216,7 +6418,7 @@ redisExecForeignBatchInsert(EState *estate,
 					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 					 errmsg("cannot insert NULL key into a Redis table")));
 
-		get_datum_as_string(key, fmstate->val_types[0],
+		get_datum_as_string(key, fmstate->val_types[0], fmstate->convert_utf8,
 							&fmstate->p_flinfo[0], &keys[i], &key_lens[i]);
 
 		if (fmstate->keyprefix &&
@@ -6225,8 +6427,12 @@ redisExecForeignBatchInsert(EState *estate,
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("key '%s' does not match table key prefix '%s'",
-							OutputFunctionCall(&fmstate->p_flinfo[0], key),
-							fmstate->keyprefix)));
+							redis_message_text(redis_output_string(&fmstate->p_flinfo[0],
+																   key,
+																   fmstate->convert_utf8),
+											   fmstate->convert_utf8),
+							redis_message_text(fmstate->keyprefix,
+											   fmstate->convert_utf8))));
 
 		value = slot_getattr(slots[i], 2, &isnull);
 		if (isnull)
@@ -6234,7 +6440,7 @@ redisExecForeignBatchInsert(EState *estate,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("cannot insert NULL into a Redis table")));
 
-		get_datum_as_string(value, fmstate->val_types[1],
+		get_datum_as_string(value, fmstate->val_types[1], fmstate->convert_utf8,
 							&fmstate->p_flinfo[1], &vals[i], &val_lens[i]);
 	}
 
@@ -6278,8 +6484,9 @@ redisExecForeignBatchInsert(EState *estate,
 		if (reply->type == REDIS_REPLY_STATUS)
 			continue;
 
-		keyval = OutputFunctionCall(&fmstate->p_flinfo[0],
-									slot_getattr(slots[i], 1, &isnull));
+		keyval = redis_output_string(&fmstate->p_flinfo[0],
+									 slot_getattr(slots[i], 1, &isnull),
+									 fmstate->convert_utf8);
 		if (reply->type == REDIS_REPLY_NIL)
 			err = NULL;			/* NX refused it: the key exists */
 		else if (reply->type == REDIS_REPLY_ERROR)
@@ -6293,10 +6500,10 @@ redisExecForeignBatchInsert(EState *estate,
 		if (err == NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNIQUE_VIOLATION),
-					 errmsg("key already exists: %s", keyval)));
+					 errmsg("key already exists: %s", redis_message_text(keyval, fmstate->convert_utf8))));
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-				 errmsg("could not add key %s: %s", keyval, err)));
+				 errmsg("could not add key %s: %s", redis_message_text(keyval, fmstate->convert_utf8), err)));
 	}
 
 	for (i = 0; i < n; i++)
@@ -6359,9 +6566,9 @@ redisExecForeignUpdate(EState *estate,
 								 &isNull);
 
 	/* Get key data and length */
-	get_datum_as_string(datum, fmstate->val_types[0],
+	get_datum_as_string(datum, fmstate->val_types[0], fmstate->convert_utf8,
 						&fmstate->p_flinfo[0], &key_data, &key_len);
-	keyval = OutputFunctionCall(&fmstate->p_flinfo[0], datum);
+	keyval = redis_output_string(&fmstate->p_flinfo[0], datum, fmstate->convert_utf8);
 
 	newkey = keyval;
 	newkey_data = key_data;
@@ -6424,12 +6631,12 @@ redisExecForeignUpdate(EState *estate,
 				bytea_datum = datum;
 				/* Force entry into key-change branch */
 				newkey = "";
-				get_datum_as_string(datum, REDIS_VAL_BYTEA,
+				get_datum_as_string(datum, REDIS_VAL_BYTEA, fmstate->convert_utf8,
 									NULL, &newkey_data, &newkey_len);
 			}
 			else
 			{
-				newkey = OutputFunctionCall(&fmstate->p_flinfo[flslot], datum);
+				newkey = redis_output_string(&fmstate->p_flinfo[flslot], datum, fmstate->convert_utf8);
 				newkey_len = strlen(newkey);
 				newkey_data = newkey;
 			}
@@ -6448,12 +6655,12 @@ redisExecForeignUpdate(EState *estate,
 			/* singleton geo: column 2 is latitude, column 3 is longitude */
 			if (attnum == 2)
 			{
-				newlat = OutputFunctionCall(&fmstate->p_flinfo[flslot], datum);
+				newlat = redis_output_string(&fmstate->p_flinfo[flslot], datum, fmstate->convert_utf8);
 				newlat_len = strlen(newlat);
 			}
 			else
 			{
-				newlong = OutputFunctionCall(&fmstate->p_flinfo[flslot], datum);
+				newlong = redis_output_string(&fmstate->p_flinfo[flslot], datum, fmstate->convert_utf8);
 				newlong_len = strlen(newlong);
 			}
 		}
@@ -6471,7 +6678,7 @@ redisExecForeignUpdate(EState *estate,
 			}
 			else
 			{
-				newval = OutputFunctionCall(&fmstate->p_flinfo[flslot], datum);
+				newval = redis_output_string(&fmstate->p_flinfo[flslot], datum, fmstate->convert_utf8);
 				newval_len = strlen(newval);
 			}
 		}
@@ -6561,7 +6768,7 @@ redisExecForeignUpdate(EState *estate,
 			ereply = redis_command1(context, "EXISTS", newkey, strlen(newkey));
 			check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failed checking key existence %s", newkey);
+						"failed checking key existence %s", redis_message_text(newkey, fmstate->convert_utf8));
 			ok = ereply->type == REDIS_REPLY_INTEGER && ereply->integer == 0;
 		}
 		else
@@ -6592,7 +6799,7 @@ redisExecForeignUpdate(EState *estate,
 			{
 				check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER) | RTYPE(REDIS_REPLY_NIL),
 							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"failed checking key existence %s", keyval);
+							"failed checking key existence %s", redis_message_text(keyval, fmstate->convert_utf8));
 
 				if (fmstate->table_type != PG_REDIS_ZSET_TABLE &&
 					fmstate->table_type != PG_REDIS_GEO_TABLE)
@@ -6609,7 +6816,7 @@ redisExecForeignUpdate(EState *estate,
 		if (!ok)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNIQUE_VIOLATION),
-					 errmsg("key already exists: %s", newkey)));
+					 errmsg("key already exists: %s", redis_message_text(newkey, fmstate->convert_utf8))));
 
 		if (!fmstate->singleton_key)
 		{
@@ -6617,7 +6824,7 @@ redisExecForeignUpdate(EState *estate,
 											fmstate->keyprefix_len) != 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_UNIQUE_VIOLATION),
-					  errmsg("key prefix condition violation: %s", newkey)));
+					  errmsg("key prefix condition violation: %s", redis_message_text(newkey, fmstate->convert_utf8))));
 
 			ereply = redis_command2(context, "RENAME",
 									keyval, strlen(keyval),
@@ -6625,7 +6832,7 @@ redisExecForeignUpdate(EState *estate,
 
 			check_reply(ereply, context, RTYPE(REDIS_REPLY_STATUS),
 						ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-						"failure renaming key %s", keyval);
+						"failure renaming key %s", redis_message_text(keyval, fmstate->convert_utf8));
 			freeReplyObject(ereply);
 
 			if ((newval || value_is_bytea) && fmstate->table_type == PG_REDIS_SCALAR_TABLE)
@@ -6634,7 +6841,7 @@ redisExecForeignUpdate(EState *estate,
 				size_t		len;
 
 				if (value_is_bytea)
-					get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA,
+					get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA, fmstate->convert_utf8,
 										NULL, &data, &len);
 				else
 				{
@@ -6646,7 +6853,7 @@ redisExecForeignUpdate(EState *estate,
 									   NULL, 0, data, len);
 				check_reply(ereply, context, RTYPE(REDIS_REPLY_STATUS),
 							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"updating key %s", newkey);
+							"updating key %s", redis_message_text(newkey, fmstate->convert_utf8));
 				freeReplyObject(ereply);
 			}
 
@@ -6667,7 +6874,7 @@ redisExecForeignUpdate(EState *estate,
 										newkey, strlen(newkey));
 				check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"adding keyset element %s", newkey);
+							"adding keyset element %s", redis_message_text(newkey, fmstate->convert_utf8));
 				freeReplyObject(ereply);
 
 				ereply = redis_command2(context, "SREM",
@@ -6675,7 +6882,7 @@ redisExecForeignUpdate(EState *estate,
 										keyval, strlen(keyval));
 				check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 							ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-							"deleting keyset element %s", keyval);
+							"deleting keyset element %s", redis_message_text(keyval, fmstate->convert_utf8));
 				freeReplyObject(ereply);
 			}
 		}
@@ -6689,7 +6896,7 @@ redisExecForeignUpdate(EState *estate,
 						size_t		len;
 
 						if (value_is_bytea)
-							get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA,
+							get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA, fmstate->convert_utf8,
 												NULL, &data, &len);
 						else
 						{
@@ -6701,7 +6908,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, data, len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_STATUS),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting value %s", newkey);
+									"setting value %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -6711,7 +6918,7 @@ redisExecForeignUpdate(EState *estate,
 						size_t		new_len;
 
 						if (value_is_bytea)
-							get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA,
+							get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA, fmstate->convert_utf8,
 												NULL, &new_data, &new_len);
 						else
 						{
@@ -6725,7 +6932,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, new_data, new_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting value %s", newkey);
+									"setting value %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 
 						ereply = redis_command(context, "SREM",
@@ -6733,7 +6940,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, key_data, key_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing value %s", keyval);
+									"removing value %s", redis_message_text(keyval, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -6752,7 +6959,7 @@ redisExecForeignUpdate(EState *estate,
 												   NULL, 0, key_data, key_len);
 							check_reply(ereply, context, RTYPE(REDIS_REPLY_STRING),
 										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"getting score for key %s", keyval);
+										"getting score for key %s", redis_message_text(keyval, fmstate->convert_utf8));
 							/*
 							 * Copy by length, not pstrdup: a Redis value is
 							 * binary and may contain NULs, which pstrdup would
@@ -6769,7 +6976,7 @@ redisExecForeignUpdate(EState *estate,
 
 						/* Add new member */
 						if (value_is_bytea)
-							get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA,
+							get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA, fmstate->convert_utf8,
 												NULL, &new_data, &new_len);
 						else
 						{
@@ -6788,7 +6995,7 @@ redisExecForeignUpdate(EState *estate,
 											   priority, priority_len, new_data, new_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting element %s", newkey);
+									"setting element %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 
 						ereply = redis_command(context, "ZREM",
@@ -6796,7 +7003,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, key_data, key_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing set element %s", keyval);
+									"removing set element %s", redis_message_text(keyval, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -6839,7 +7046,7 @@ redisExecForeignUpdate(EState *estate,
 						ereply = redis_exec_argv(context, 5, argv, argvlen);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"setting element %s", newkey);
+									"setting element %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 
 						ereply = redis_command(context, "ZREM",
@@ -6847,7 +7054,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, key_data, key_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing set element %s", keyval);
+									"removing set element %s", redis_message_text(keyval, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -6865,7 +7072,7 @@ redisExecForeignUpdate(EState *estate,
 												   NULL, 0, key_data, key_len);
 							check_reply(ereply, context, RTYPE(REDIS_REPLY_STRING),
 										ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-										"fetching value for key %s", keyval);
+										"fetching value for key %s", redis_message_text(keyval, fmstate->convert_utf8));
 							/*
 							 * Copy by length, not pstrdup: a Redis hash value
 							 * is binary and may contain NULs, which pstrdup
@@ -6882,7 +7089,7 @@ redisExecForeignUpdate(EState *estate,
 
 						/* add before removing - see the keyset case above */
 						if (value_is_bytea)
-							get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA,
+							get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA, fmstate->convert_utf8,
 												NULL, &val_data, &val_len);
 						else
 						{
@@ -6894,7 +7101,7 @@ redisExecForeignUpdate(EState *estate,
 											   newkey_data, newkey_len, val_data, val_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"adding hash element %s", newkey);
+									"adding hash element %s", redis_message_text(newkey, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 
 						ereply = redis_command(context, "HDEL",
@@ -6902,7 +7109,7 @@ redisExecForeignUpdate(EState *estate,
 											   NULL, 0, key_data, key_len);
 						check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 									ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-									"removing hash element %s", keyval);
+									"removing hash element %s", redis_message_text(keyval, fmstate->convert_utf8));
 						freeReplyObject(ereply);
 					}
 					break;
@@ -6920,7 +7127,7 @@ redisExecForeignUpdate(EState *estate,
 
 			Assert(fmstate->table_type == PG_REDIS_SCALAR_TABLE);
 			if (value_is_bytea)
-				get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA,
+				get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA, fmstate->convert_utf8,
 									NULL, &val_data, &val_len);
 			else
 			{
@@ -6945,7 +7152,7 @@ redisExecForeignUpdate(EState *estate,
 				size_t		val_len;
 
 				if (value_is_bytea)
-					get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA,
+					get_datum_as_string(bytea_datum, REDIS_VAL_BYTEA, fmstate->convert_utf8,
 										NULL, &val_data, &val_len);
 				else
 				{
@@ -6987,7 +7194,7 @@ redisExecForeignUpdate(EState *estate,
 
 		check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER) | RTYPE(REDIS_REPLY_STATUS),
 					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"setting key %s", keyval);
+					"setting key %s", redis_message_text(keyval, fmstate->convert_utf8));
 		freeReplyObject(ereply);
 	}
 
@@ -7065,7 +7272,7 @@ redisExecForeignUpdate(EState *estate,
 		ereply = redis_command1(context, "DEL", stagingkey, stagingkey_len);
 		check_reply(ereply, context, RTYPE(REDIS_REPLY_INTEGER),
 					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"could not clear staging key for %s", newkey);
+					"could not clear staging key for %s", redis_message_text(newkey, fmstate->convert_utf8));
 		freeReplyObject(ereply);
 
 		argv[1] = stagingkey;
@@ -7079,7 +7286,7 @@ redisExecForeignUpdate(EState *estate,
 				size_t		score_len;
 
 				if (fmstate->with_scores)
-					get_datum_as_string(score_elements[i], score_valtype,
+					get_datum_as_string(score_elements[i], score_valtype, fmstate->convert_utf8,
 										&fmstate->p_flinfo[fmstate->scores_pidx],
 										&score_data, &score_len);
 				else
@@ -7092,12 +7299,12 @@ redisExecForeignUpdate(EState *estate,
 				/* score comes BEFORE value in ZADD */
 				argv[2 + 2 * i] = score_data;
 				argvlen[2 + 2 * i] = score_len;
-				get_datum_as_string(array_elems[i], array_elem_valtype,
+				get_datum_as_string(array_elems[i], array_elem_valtype, fmstate->convert_utf8,
 									&fmstate->p_flinfo[1],
 									&argv[2 + 2 * i + 1], &argvlen[2 + 2 * i + 1]);
 			}
 			else
-				get_datum_as_string(array_elems[i], array_elem_valtype,
+				get_datum_as_string(array_elems[i], array_elem_valtype, fmstate->convert_utf8,
 									&fmstate->p_flinfo[1],
 									&argv[2 + i], &argvlen[2 + i]);
 		}
@@ -7117,7 +7324,7 @@ redisExecForeignUpdate(EState *estate,
 								newkey_data, newkey_len);
 		check_reply(ereply, context, RTYPE(REDIS_REPLY_STATUS),
 					ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION,
-					"could not replace key %s", newkey);
+					"could not replace key %s", redis_message_text(newkey, fmstate->convert_utf8));
 		freeReplyObject(ereply);
 	}
 	return slot;

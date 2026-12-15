@@ -322,29 +322,22 @@ delete from db15_bytea_scalar_ns;
 
 select * from db15_bytea_scalar_ns;
 
--- Bytes that are not valid in the database encoding must not reach a text
--- column. Array elements were always checked, but the scalar key and value
--- became text through CStringGetTextDatum() or BuildTupleFromCStrings(),
--- neither of which checks, so the bytes landed in a text column -- and
--- anything that copied them into a table stored them, leaving a table no
--- pg_dump of it can restore.
+-- Bytes that are not valid text must not reach a text column. Array elements
+-- were always checked, but the scalar key and value became text through
+-- CStringGetTextDatum() or BuildTupleFromCStrings(), neither of which checks,
+-- so the bytes landed in a text column -- and anything that copied them into
+-- a table stored them, leaving a table no pg_dump of it can restore.
 --
 -- One key, read three ways. Through a prefixed table, where the value fills
 -- column 1 of the scan that serves tables of many keys; through a singleton
 -- table, where it fills column 0 of the other scan function altogether; and
 -- through a bytea column, which is where bytes that are not text belong and
--- which must still hand them back untouched.
+-- which must still hand them back untouched. The bytea read is asserted in
+-- hex, which reads the same under every encoding.
 --
--- Whether the first two are an error depends on the database encoding, and
--- there is one expected file for every encoding this suite may run under.
--- pg_verifymbstr() rejects these bytes under UTF8 and accepts every byte
--- under SQL_ASCII, which has no invalid ones; both are right. So each read is
--- compared against what its own encoding demands and only the verdict is
--- printed, the same verdict either way. The message cannot be printed: it
--- names UTF8, and a SQL_ASCII run has no message at all. It is asserted
--- inside the procedure instead, where a changed one still fails. The bytea
--- read needs none of this and is asserted directly, in hex, which reads the
--- same under every encoding.
+-- By default the text in Redis is taken to be UTF-8, whatever the database
+-- encoding, so these bytes are rejected the same way under every one of them,
+-- SQL_ASCII included, and the error can be shown as it is.
 
 \! printf '\206\244name' | redis-cli -n 15 -x set enc_1 > /dev/null
 
@@ -359,6 +352,33 @@ create foreign table db15_enc_single(value text)
 create foreign table db15_enc_bytea(key text, value bytea)
        server localredis
        options (database '15', tablekeyprefix 'enc_');
+
+-- key = <value>, so neither read enumerates the keyspace
+select value from db15_enc where key = 'enc_1';
+
+select value from db15_enc_single;
+
+select key, encode(value, 'hex') from db15_enc_bytea where key = 'enc_1';
+
+-- With use_database_encoding the bytes are passed through, checked only
+-- against the database encoding, so whether they are an error depends on it,
+-- and there is one expected file for every encoding this suite may run under.
+-- pg_verifymbstr() rejects these bytes under UTF8 and accepts every byte
+-- under SQL_ASCII, which has no invalid ones; both are right. So each read is
+-- compared against what its own encoding demands and only the verdict is
+-- printed, the same verdict either way. The message cannot be printed: it
+-- names UTF8, and a SQL_ASCII run has no message at all. It is asserted
+-- inside the procedure instead, where a changed one still fails.
+
+create foreign table db15_enc_raw(key text, value text)
+       server localredis
+       options (database '15', tablekeyprefix 'enc_',
+                use_database_encoding 'true');
+
+create foreign table db15_enc_raw_single(value text)
+       server localredis
+       options (database '15', singleton_key 'enc_1',
+                use_database_encoding 'true');
 
 -- Only character_not_in_repertoire is caught: any other error is this
 -- procedure failing to test what it claims, and is better seen than
@@ -386,18 +406,17 @@ begin
   end if;
 end $$;
 
--- key = <value>, so neither read enumerates the keyspace
-call enc_case($q$select value from db15_enc where key = 'enc_1'$q$);
+call enc_case($q$select value from db15_enc_raw where key = 'enc_1'$q$);
 
-call enc_case($q$select value from db15_enc_single$q$);
-
-select key, encode(value, 'hex') from db15_enc_bytea where key = 'enc_1';
+call enc_case($q$select value from db15_enc_raw_single$q$);
 
 drop procedure enc_case(text);
 
 drop foreign table db15_enc;
 drop foreign table db15_enc_single;
 drop foreign table db15_enc_bytea;
+drop foreign table db15_enc_raw;
+drop foreign table db15_enc_raw_single;
 
 -- seeded with redis-cli because of the bytes it holds, and only ever read, so
 -- it goes the way it was made

@@ -180,3 +180,14 @@ jobs:
             cat test/regression.diffs test/log/*.log 2>/dev/null
             exit 1
           }
+
+      # The cluster above is UTF8, but the buildfarm also runs this suite in
+      # C-locale clusters, whose databases are SQL_ASCII, and some tests read
+      # differently there. Run it again in a SQL_ASCII database so a test that
+      # passes only under UTF8 fails here rather than on the buildfarm.
+      - name: Run regression tests in a SQL_ASCII database
+        run: |
+          make installcheck EXTRA_REGRESS_OPTS="--encoding=SQL_ASCII --no-locale" || {
+            cat test/regression.diffs test/log/*.log 2>/dev/null
+            exit 1
+          }

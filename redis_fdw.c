@@ -634,7 +634,8 @@ static char *redis_array_to_text(redisReply *reply, int offset, int stride,
 static Datum process_redis_array(redisReply *reply, Oid elem_type,
 								 int offset, int stride, bool convert);
 static void check_reply(redisReply *reply, redisContext *context,
-						int allowed, int error_code, char *message, char *arg);
+						int allowed, int error_code, const char *message,
+						const char *arg);
 static redisReply *redis_command_impl(redisContext *context,
 						const char *cmd, size_t cmd_len,
 						const char *key, size_t key_len,
@@ -652,10 +653,10 @@ static redisReply *redis_command2_impl(redisContext *context,
 #define redis_command2(ctx, cmd, arg1, arg1_len, arg2, arg2_len) \
 	redis_command2_impl(ctx, cmd, sizeof(cmd) - 1, arg1, arg1_len, arg2, arg2_len)
 static inline redis_val_type classify_type(Oid typid);
-static char *redis_text_in(const char *s, int len, bool convert);
-static char *redis_text_out(const char *s, int len, bool convert);
+static char *redis_text_in(char *s, int len, bool convert);
+static char *redis_text_out(char *s, int len, bool convert);
 static char *redis_output_string(FmgrInfo *flinfo, Datum datum, bool convert);
-static char *redis_message_text(const char *s, bool convert);
+static const char *redis_message_text(const char *s, bool convert);
 static inline bool redis_zset_has_scores_column(redis_table_type table_type,
 									const char *singleton_key, int natts);
 static void get_datum_as_string(Datum datum, redis_val_type valtype, bool convert,
@@ -664,13 +665,13 @@ static void redis_geo_fill_missing_coords(redisContext *context,
 						RedisFdwModifyState *fmstate,
 						const char *member_data, size_t member_len,
 						char *keyval,
-						char **lat, size_t *lat_len,
-						char **lon, size_t *lon_len);
+						const char **lat, size_t *lat_len,
+						const char **lon, size_t *lon_len);
 static char *redis_format_ewkt_point(const char *long_str, const char *lat_str);
 static void redis_fetch_geo_positions(RedisFdwExecutionState *festate);
 static void redis_parse_ewkt_point(const char *text,
-								   char **lon, size_t *lon_len,
-								   char **lat, size_t *lat_len);
+								   const char **lon, size_t *lon_len,
+								   const char **lat, size_t *lat_len);
 static void redis_check_geo_coords(const char *lon, size_t lon_len,
 								   const char *lat, size_t lat_len);
 
@@ -3545,6 +3546,7 @@ redis_dedup_batch(RedisFdwExecutionState *festate)
 		{
 			RedisSeenKey probe;
 			RedisSeenKey *entry;
+			char	   *copy;
 			bool		found;
 
 			probe.data = elem->str;
@@ -3557,9 +3559,9 @@ redis_dedup_batch(RedisFdwExecutionState *festate)
 				batch->element[i] = NULL;
 				continue;
 			}
-			entry->data = MemoryContextAlloc(festate->dedup_cxt,
-											 Max(elem->len, 1));
-			memcpy((char *) entry->data, elem->str, elem->len);
+			copy = MemoryContextAlloc(festate->dedup_cxt, Max(elem->len, 1));
+			memcpy(copy, elem->str, elem->len);
+			entry->data = copy;
 			entry->len = elem->len;
 		}
 
@@ -4521,7 +4523,7 @@ redisGetQual(Node *node, TupleDesc tupdesc, PlanState *planstate,
  *		because cstring_to_text_with_len() would store all of it.
  */
 static char *
-redis_text_in(const char *s, int len, bool convert)
+redis_text_in(char *s, int len, bool convert)
 {
 	char	   *res;
 
@@ -4530,7 +4532,7 @@ redis_text_in(const char *s, int len, bool convert)
 	else
 	{
 		pg_verifymbstr(s, len, false);
-		res = (char *) s;
+		res = s;
 	}
 
 	if (res == s && s[len] != '\0')
@@ -4546,10 +4548,10 @@ redis_text_in(const char *s, int len, bool convert)
  *		itself; it is NUL-terminated if s was, or if it was converted.
  */
 static char *
-redis_text_out(const char *s, int len, bool convert)
+redis_text_out(char *s, int len, bool convert)
 {
 	if (!convert)
-		return (char *) s;
+		return s;
 
 	return pg_server_to_any(s, len, PG_UTF8);
 }
@@ -4579,13 +4581,13 @@ redis_output_string(FmgrInfo *flinfo, Datum datum, bool convert)
  *		fail while an error is being reported; so every non-ASCII byte is
  *		written as \xNN instead, which every server encoding can hold.
  */
-static char *
+static const char *
 redis_message_text(const char *s, bool convert)
 {
 	StringInfoData buf;
 
 	if (!convert || GetDatabaseEncoding() == PG_UTF8)
-		return (char *) s;
+		return s;
 
 	initStringInfo(&buf);
 	for (const unsigned char *p = (const unsigned char *) s; *p; p++)
@@ -5209,7 +5211,7 @@ redisBeginForeignModify(ModifyTableState *mtstate,
 
 static void
 check_reply(redisReply *reply, redisContext *context, int allowed,
-			int error_code, char *message, char *arg)
+			int error_code, const char *message, const char *arg)
 {
 	char	   *err;
 	char	   *xmessage;
@@ -5397,14 +5399,15 @@ get_datum_as_string(Datum datum, redis_val_type valtype, bool convert,
 		case REDIS_VAL_TEXT:
 			{
 				text	   *t = DatumGetTextPP(datum);
+				char	   *str = VARDATA_ANY(t);
 
-				*data = VARDATA_ANY(t);
+				*data = str;
 				*len = VARSIZE_ANY_EXHDR(t);
 				if (convert)
 				{
-					char	   *conv = redis_text_out(*data, *len, true);
+					char	   *conv = redis_text_out(str, *len, true);
 
-					if (conv != *data)
+					if (conv != str)
 					{
 						*data = conv;
 						*len = strlen(conv);
@@ -5605,7 +5608,7 @@ redisExecForeignInsert(EState *estate,
 				break;
 			case PG_REDIS_GEO_TABLE:
 				{
-					char	   *lat_data,
+					const char *lat_data,
 							   *long_data;
 					size_t		lat_len,
 								long_len;
@@ -5626,10 +5629,10 @@ redisExecForeignInsert(EState *estate,
 					{
 						get_datum_as_string(extra, fmstate->val_types[1], fmstate->convert_utf8,
 											&fmstate->p_flinfo[1],
-											(const char **) &lat_data, &lat_len);
+											&lat_data, &lat_len);
 						get_datum_as_string(extra2, fmstate->val_types[2], fmstate->convert_utf8,
 											&fmstate->p_flinfo[2],
-											(const char **) &long_data, &long_len);
+											&long_data, &long_len);
 					}
 
 					redis_check_geo_coords(long_data, long_len, lat_data, lat_len);
@@ -6106,8 +6109,8 @@ static void
 redis_geo_fill_missing_coords(redisContext *context, RedisFdwModifyState *fmstate,
 							  const char *member_data, size_t member_len,
 							  char *keyval,
-							  char **lat, size_t *lat_len,
-							  char **lon, size_t *lon_len)
+							  const char **lat, size_t *lat_len,
+							  const char **lon, size_t *lon_len)
 {
 	redisReply *posreply;
 	redisReply *pos;
@@ -6197,13 +6200,15 @@ redis_format_ewkt_point(const char *long_str, const char *lat_str)
  */
 static void
 redis_parse_ewkt_point(const char *text,
-					   char **lon, size_t *lon_len,
-					   char **lat, size_t *lat_len)
+					   const char **lon, size_t *lon_len,
+					   const char **lat, size_t *lat_len)
 {
 	const char *p = text;
 	char	   *endptr;
 	double		londbl,
 				latdbl;
+	char	   *lonbuf;
+	char	   *latbuf;
 
 	while (isspace((unsigned char) *p))
 		p++;
@@ -6265,13 +6270,15 @@ redis_parse_ewkt_point(const char *text,
 				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 				 errmsg("invalid geo point value: \"%s\"", text)));
 
-	*lon = palloc(64);
-	snprintf(*lon, 64, "%.17g", londbl);
-	*lon_len = strlen(*lon);
+	lonbuf = palloc(64);
+	snprintf(lonbuf, 64, "%.17g", londbl);
+	*lon = lonbuf;
+	*lon_len = strlen(lonbuf);
 
-	*lat = palloc(64);
-	snprintf(*lat, 64, "%.17g", latdbl);
-	*lat_len = strlen(*lat);
+	latbuf = palloc(64);
+	snprintf(latbuf, 64, "%.17g", latdbl);
+	*lat = latbuf;
+	*lat_len = strlen(latbuf);
 }
 
 /*
@@ -6535,9 +6542,9 @@ redisExecForeignUpdate(EState *estate,
 	size_t		newkey_len;			/* new key length */
 	char	   *newval = NULL;
 	size_t		newval_len = 0;
-	char	   *newlat = NULL;			/* singleton geo latitude */
+	const char *newlat = NULL;		/* singleton geo latitude */
 	size_t		newlat_len = 0;
-	char	   *newlong = NULL;		/* singleton geo longitude */
+	const char *newlong = NULL;		/* singleton geo longitude */
 	size_t		newlong_len = 0;
 	bool		isNull;
 	ListCell   *lc = NULL;
